@@ -36,6 +36,8 @@ const CORE_SETTING_KEYS = new Set([
     'quickReplyV2', 'randomizer', 'speech_recognition', 'rvc', 'gallery', 'cfg', 'variables',
     'attachments', 'character_attachments', 'disabled_attachments', 'regex', 'character_allowed_regex',
     'preset_allowed_regex', 'autoConnect', 'notifyUpdates', 'apiUrl', 'apiKey', 'vectors',
+    // added in later releases (checked against SillyTavern 1.19.1)
+    'regex_presets', 'vrm', 'gallery', 'assets', 'source', 'token_counter',
 ]);
 
 // ---------------------------------------------------------------- settings
@@ -260,10 +262,18 @@ export function fingerprint(manifest, files, coreIds = new Set()) {
             if (al) for (const a of al[1].matchAll(/(['"`])([\w-]+)\1/g)) fp.commands.add(a[2].toLowerCase());
         }
 
-        // Macros
-        for (const re of [/macros\.register\(\s*(['"`])([\w.-]+)\1/g, /registerMacro\(\s*(['"`])([\w.-]+)\1/g, /registerAlias\(\s*(['"`])[\w.-]+\1\s*,\s*(['"`])([\w.-]+)\2/g]) {
-            while ((m = re.exec(text))) fp.macros.add((m[3] || m[2]).toLowerCase());
+        // Macros: legacy registerMacro('x', ...) and the 1.19 macro engine
+        // macros.register('x', { handler, aliases: [{ alias: 'y' }] }); the name may be a constant
+        const reMacro = /(?:macros\.register|(?:macros\.registry\.|MacrosParser\.|\b)registerMacro)\(\s*([^,()]{1,80}?)\s*,/g;
+        while ((m = reMacro.exec(text))) {
+            const name = resolveToken(m[1], consts);
+            if (name && /^[\w.-]+$/.test(name)) fp.macros.add(name.toLowerCase());
+            const win = text.slice(m.index, m.index + 1500);
+            const al = win.match(/\baliases\s*:\s*\[([\s\S]{0,600}?)\]/);
+            if (al) for (const a of al[1].matchAll(/\balias\s*:\s*(['"`])([\w-]+)\1/g)) fp.macros.add(a[2].toLowerCase());
         }
+        const reAlias = /registerAlias\(\s*(['"`])[\w.-]+\1\s*,\s*(['"`])([\w.-]+)\2/g;
+        while ((m = reAlias.exec(text))) fp.macros.add(m[3].toLowerCase());
 
         // Function tools
         const reTool = /registerFunctionTool\(\s*\{/g;
@@ -696,27 +706,37 @@ function aiTargetLabel() {
 }
 
 /**
- * Sends ONLY the given system + user messages.
- * With a profile: the profile's API, model, key and proxy are used; the profile's preset
- * (prompt order, samplers) and instruct template are skipped unless usePreset is on.
- * Without a profile: falls back to the current connection via generateRaw (no chat, no character card).
- */
-/**
- * Without a preset, SillyTavern does not send Vertex AI's auth mode with profile requests, so the
- * server falls back to Express (API key) mode and Google rejects service-account setups with
- * "API keys are not supported by this API". Fill those fields from the current settings.
+ * Extra request fields a connection profile does not carry by itself (checked against SillyTavern 1.19.1).
+ * Vertex AI: without a preset the auth mode is not sent, so the server falls back to Express (API key)
+ * mode and Google rejects service-account setups with "API keys are not supported by this API".
+ * NanoGPT: the chosen provider is a separate setting; send it only when the profile uses the same model.
+ * Only fields that match the profile's own source are added.
  */
 function profileOverrides(profileId) {
     const ctx = SillyTavern.getContext();
     const cc = ctx.chatCompletionSettings || {};
     const out = {};
-    if (cc.vertexai_auth_mode) out.vertexai_auth_mode = cc.vertexai_auth_mode;
-    if (cc.vertexai_express_project_id) out.vertexai_express_project_id = cc.vertexai_express_project_id;
     const profile = ctx.extensionSettings.connectionManager?.profiles?.find(p => p.id === profileId);
-    if (profile && !profile['api-url'] && cc.vertexai_region) out.vertexai_region = cc.vertexai_region;
+    if (!profile) return out;
+    const source = ctx.CONNECT_API_MAP?.[profile.api]?.source || profile.api;
+    if (source === 'vertexai') {
+        if (cc.vertexai_auth_mode) out.vertexai_auth_mode = cc.vertexai_auth_mode;
+        if (cc.vertexai_express_project_id) out.vertexai_express_project_id = cc.vertexai_express_project_id;
+        // 1.19 sends the profile's "api-url" as the region; fill it from settings when the profile has none
+        if (!profile['api-url'] && cc.vertexai_region) out.vertexai_region = cc.vertexai_region;
+    }
+    if (source === 'nanogpt' && cc.nanogpt_provider && (!profile.model || profile.model === cc.nanogpt_model)) {
+        out.nanogpt_provider = cc.nanogpt_provider;
+    }
     return out;
 }
 
+/**
+ * Sends ONLY the given system + user messages.
+ * With a profile: the profile's API, model, key and proxy are used; the profile's preset
+ * (prompt order, samplers) and instruct template are skipped unless usePreset is on.
+ * Without a profile: falls back to the current connection via generateRaw (no chat, no character card).
+ */
 async function callLLM(system, user, maxTokens, profileId, usePreset = false) {
     const ctx = SillyTavern.getContext();
     if (profileId && ctx.ConnectionManagerRequestService) {
@@ -1161,11 +1181,29 @@ function registerCommand() {
     }));
 }
 
+// ---------------------------------------------------------------- manifest hooks
+
+/**
+ * "clean" hook (SillyTavern 1.19+): called when the user picks "Clean extension data" or deletes the
+ * extension with cleanup. Removes this extension's saved settings; ST saves and reloads afterwards.
+ */
+export function onClean() {
+    const { extensionSettings } = SillyTavern.getContext();
+    delete extensionSettings[MODULE];
+}
+
 // ---------------------------------------------------------------- init
+
+/** True when ST imported this module only to call a hook (e.g. "clean") while the extension is turned off. */
+function loadedWhileDisabled() {
+    const disabled = SillyTavern.getContext().extensionSettings?.disabledExtensions || [];
+    return !!SELF_FOLDER && disabled.includes(SELF_FOLDER);
+}
 
 if (globalThis.SillyTavern?.getContext) {
     const { eventSource, event_types } = SillyTavern.getContext();
     eventSource.on(event_types.APP_READY, () => {
+        if (loadedWhileDisabled()) return;
         try {
             getSettings();
             createSettingsUI();
