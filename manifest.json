@@ -1,11 +1,11 @@
 {
     "display_name": "Extension Conflict Checker",
-    "loading_order": 100,
+    "loading_order": -10,
     "dependencies": [],
     "js": "index.js",
     "css": "style.css",
     "author": "KKANG000",
-    "version": "1.4.0",
+    "version": "1.5.0",
     "homePage": "https://github.com/sdafaff346/ST-Extension-Conflict-Checker",
     "auto_update": true,
     "minimum_client_version": "1.13.0",

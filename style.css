@@ -44,3 +44,14 @@
 .ecc-info-group { margin-top: 10px; }
 .ecc-info-group > summary { cursor: pointer; padding: 6px 2px; opacity: 0.85; }
 .ecc-info-group > summary small { opacity: 0.7; }
+
+/* runtime check (1.5.0) */
+.ecc-rt { margin-top: 5px; font-size: 0.9em; }
+.ecc-rt .ecc-badge { display: inline-block; margin-right: 4px; }
+.ecc-rt-confirmed .ecc-badge { background: rgba(220, 60, 60, 0.35); }
+.ecc-rt-partial .ecc-badge { background: rgba(230, 170, 40, 0.35); }
+.ecc-rt-notseen .ecc-badge { background: rgba(60, 170, 90, 0.35); }
+.ecc-rt-unknown { opacity: 0.8; }
+.ecc-rt-status { font-size: 0.88em; opacity: 0.85; margin-bottom: 8px; }
+.ecc-ai-quote { font-size: 0.85em; opacity: 0.85; margin-top: 2px; }
+.ecc-ai-warn { font-size: 0.88em; color: #e6aa28; margin-top: 3px; }

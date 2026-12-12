@@ -1,6 +1,10 @@
 // Extension Conflict Checker
 // Statically scans extension source code (manifest, JS entry + relative imports, CSS, templates)
 // and reports places where two extensions are likely to step on each other.
+// Since 1.5.0 a runtime recorder (runtime.js) also watches the live page, so the report can say
+// whether a candidate really happened.
+
+import { installRecorder, rec, annotateRuntime, ownerIdOf } from './runtime.js';
 
 const MODULE = 'ext_conflict_checker';
 const LOG = '[ConflictChecker]';
@@ -27,6 +31,11 @@ const defaultSettings = Object.freeze({
     includeDisabled: false,
     includeSystem: false,
     lastUrl: '',
+    // 1.5.0
+    runtimeRecord: true,
+    runtimeWatch: { globals: [], settings: [], patches: [], interceptors: [] },
+    aiFollowUp: true,
+    aiDoubleCheck: false,
 });
 
 // Keys in extension_settings that belong to ST core; writing them is normal, not a conflict
@@ -51,8 +60,14 @@ function getSettings() {
     if (extensionSettings[MODULE].aiMaxTokens === 3000) extensionSettings[MODULE].aiMaxTokens = 8000;
     for (const key of Object.keys(defaultSettings)) {
         if (!Object.hasOwn(extensionSettings[MODULE], key)) {
-            extensionSettings[MODULE][key] = defaultSettings[key];
+            // clone: nested defaults must not be shared with (and changed through) the saved settings
+            extensionSettings[MODULE][key] = structuredClone(defaultSettings[key]);
         }
+    }
+    const w = extensionSettings[MODULE].runtimeWatch;
+    if (!w || typeof w !== 'object' || Array.isArray(w)) extensionSettings[MODULE].runtimeWatch = structuredClone(defaultSettings.runtimeWatch);
+    for (const k of Object.keys(defaultSettings.runtimeWatch)) {
+        if (!Array.isArray(extensionSettings[MODULE].runtimeWatch[k])) extensionSettings[MODULE].runtimeWatch[k] = [];
     }
     return extensionSettings[MODULE];
 }
@@ -222,6 +237,7 @@ export function fingerprint(manifest, files, coreIds = new Set()) {
         commands: new Set(), macros: new Set(), tools: new Set(), globals: new Set(),
         settingsKeys: new Set(), domIds: new Set(), patches: new Set(), firstLast: new Set(),
         hotkeys: new Set(), cssImportant: new Map(), events: new Set(),
+        eventWrites: new Map(), // event constant name -> Set of things its handlers change (see WRITE_TARGETS)
         interceptor: manifest.generate_interceptor || '', hash: '',
     };
     const jsTexts = [];
@@ -317,12 +333,21 @@ export function fingerprint(manifest, files, coreIds = new Set()) {
             while ((m = re.exec(text))) fp.patches.add(fmt(m));
         }
 
-        // Events and ordering hooks
-        const reEv = /eventSource\.(on|once|makeFirst|makeLast)\(\s*(?:(?:event_types|eventTypes|tavern_events)\.([A-Z_]+)|(['"`])([\w-]+)\3)/g;
+        // Events and ordering hooks. Names are normalized to the event_types constant, so
+        // eventSource.on('message_received', ...) and on(event_types.MESSAGE_RECEIVED, ...) match.
+        const reEv = /eventSource\.(on|once|makeFirst|makeLast)\(\s*(?:(?:event_types|eventTypes|tavern_events)\.([A-Z_]+)|(['"`])([\w-]+)\3)\s*,\s*/g;
         while ((m = reEv.exec(text))) {
-            const ev = m[2] || m[4];
+            const ev = normEvent(m[2] || m[4]);
             fp.events.add(ev);
             if (m[1] === 'makeFirst' || m[1] === 'makeLast') fp.firstLast.add(`${m[1]}:${ev}`);
+            // What the handler changes (only for events whose handlers usually rewrite messages or prompts)
+            if (WRITE_EVENTS.has(ev)) {
+                const body = handlerBody(text, m.index + m[0].length);
+                for (const t of writeTargets(ev, body)) {
+                    if (!fp.eventWrites.has(ev)) fp.eventWrites.set(ev, new Set());
+                    fp.eventWrites.get(ev).add(t);
+                }
+            }
         }
 
         // Hotkeys (heuristic: key literal close to a modifier check, in a file that listens to keydown)
@@ -336,6 +361,112 @@ export function fingerprint(manifest, files, coreIds = new Set()) {
         }
     }
     return fp;
+}
+
+// ---------------------------------------------------------------- events: which value a handler changes
+
+// event_types values that are not simply the lowercase constant name (SillyTavern 1.19.1)
+const EVENT_VALUE_TO_NAME = {
+    chat_id_changed: 'CHAT_CHANGED', chatloaded: 'CHAT_LOADED', characterdeleted: 'CHARACTER_DELETED',
+    stream_token_received: 'STREAM_TOKEN_RECEIVED', chardmanagementdropdown: 'CHARACTER_MANAGEMENT_DROPDOWN',
+    charmanagementdropdown: 'CHARACTER_MANAGEMENT_DROPDOWN',
+};
+
+/** 'message_received' / 'MESSAGE_RECEIVED' -> 'MESSAGE_RECEIVED'. Exported for testing. */
+export function normEvent(ev) {
+    const s = String(ev || '');
+    if (/^[A-Z0-9_]+$/.test(s)) return s;
+    return EVENT_VALUE_TO_NAME[s.toLowerCase()] || s.replace(/-/g, '_').toUpperCase();
+}
+
+const MESSAGE_EVENTS = new Set(['MESSAGE_RECEIVED', 'MESSAGE_SENT', 'CHARACTER_MESSAGE_RENDERED', 'USER_MESSAGE_RENDERED',
+    'MESSAGE_EDITED', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED']);
+const PROMPT_CHAT_EVENTS = new Set(['CHAT_COMPLETION_PROMPT_READY']);
+const PROMPT_TEXT_EVENTS = new Set(['GENERATE_AFTER_COMBINE_PROMPTS', 'GENERATE_BEFORE_COMBINE_PROMPTS']);
+const WRITE_EVENTS = new Set([...MESSAGE_EVENTS, ...PROMPT_CHAT_EVENTS, ...PROMPT_TEXT_EVENTS]);
+
+// Korean names of the values, for the report
+export const WRITE_TARGETS = {
+    'chat.mes': '메시지 본문(mes)',
+    'chat.display_text': '메시지 표시용 글(display_text)',
+    'dom.mes_text': '화면의 메시지 글(.mes_text)',
+    'prompt.chat': 'AI로 보내는 프롬프트 메시지 목록',
+    'prompt.text': 'AI로 보내는 프롬프트 글',
+};
+
+function matchBrace(text, open) {
+    let depth = 0;
+    let q = '';
+    const end = Math.min(text.length, open + 6000);
+    for (let i = open; i < end; i++) {
+        const c = text[i];
+        if (q) {
+            if (c === '\\') i++;
+            else if (c === q) q = '';
+            continue;
+        }
+        if (c === '"' || c === "'" || c === '`') q = c;
+        else if (c === '{') depth++;
+        else if (c === '}' && --depth === 0) return text.slice(open, i + 1);
+    }
+    return text.slice(open, end);
+}
+
+/** Body of a named function (function f(){} / const f = (..) => {} / method f(..) {}). */
+function definitionBody(text, name) {
+    if (!/^[A-Za-z_$][\w$]*$/.test(name)) return '';
+    const n = escRe(name);
+    const re = new RegExp(`(?:function\\s*\\*?\\s*${n}\\s*\\([^)]*\\)\\s*|\\b${n}\\s*=\\s*(?:async\\s*)?(?:function\\b[^(]*\\([^)]*\\)|\\([^)]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)\\s*|(?:^|[\\s;{}])(?:async\\s+)?${n}\\s*\\([^)]*\\)\\s*)\\{`, 'm');
+    const m = re.exec(text);
+    if (!m) return '';
+    return matchBrace(text, m.index + m[0].length - 1);
+}
+
+/**
+ * The code that runs for the listener argument that starts at `from`
+ * (inline function, arrow expression or a named function, plus one level of named helpers it calls).
+ */
+function handlerBody(text, from) {
+    const head = text.slice(from, from + 300);
+    let body = '';
+    const inline = head.match(/^(?:async\s*)?(?:function\b[^(]*\([^)]*\)|\([^)]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)\s*/);
+    if (inline) {
+        const start = from + inline[0].length;
+        body = text[start] === '{' ? matchBrace(text, start) : text.slice(start, start + 600).split(/[;\n]/)[0];
+    } else {
+        const ref = head.match(/^(?:this\.)?([A-Za-z_$][\w$]*)(?:\.bind\([^)]*\))?\s*[,)]/);
+        if (ref) body = definitionBody(text, ref[1]);
+    }
+    if (!body) return '';
+    // One level of helpers: onMessage(id) { processMessage(id) } etc.
+    const seen = new Set();
+    let extra = '';
+    for (const c of body.matchAll(/(?<![.\w$])([A-Za-z_$][\w$]{2,})\s*\(/g)) {
+        const name = c[1];
+        if (seen.size >= 6 || seen.has(name) || /^(if|for|while|switch|catch|function|return|await|typeof|console|setTimeout|Number|String|Boolean|Array|Object|JSON|Math|Promise|parseInt|getContext)$/.test(name)) continue;
+        seen.add(name);
+        extra += definitionBody(text, name).slice(0, 3000);
+    }
+    return body + extra;
+}
+
+/** Values the handler body changes. Exported for testing. */
+export function writeTargets(ev, body) {
+    const out = new Set();
+    if (!body) return out;
+    if (MESSAGE_EVENTS.has(ev)) {
+        if (/\.mes\s*(?:\+|\?\?|\|\|)?=(?!=)/.test(body) || /\[\s*['"]mes['"]\s*\]\s*(?:\+)?=(?!=)/.test(body)) out.add('chat.mes');
+        if (/\.display_text\s*(?:\+|\?\?|\|\|)?=(?!=)/.test(body)) out.add('chat.display_text');
+        if (/mes_text[\s\S]{0,160}?(?:\.(?:html|text|append|prepend|replaceWith|empty)\(|\.(?:innerHTML|textContent|innerText)\s*(?:\+)?=(?!=))/.test(body)) out.add('dom.mes_text');
+        if (/(?:updateMessageBlock|messageFormatting)\s*\(/.test(body) && out.has('chat.mes')) out.add('dom.mes_text');
+    }
+    if (PROMPT_CHAT_EVENTS.has(ev)) {
+        if (/\.chat\s*\.(?:push|splice|unshift|pop|shift|length\s*=)|\.chat\s*\[[^\]]*\]\s*=(?!=)|\.chat\s*=(?!=)|\.content\s*(?:\+)?=(?!=)/.test(body)) out.add('prompt.chat');
+    }
+    if (PROMPT_TEXT_EVENTS.has(ev)) {
+        if (/\.prompt\s*(?:\+)?=(?!=)/.test(body)) out.add('prompt.text');
+    }
+    return out;
 }
 
 function scanIds(text, fp, coreIds) {
@@ -380,8 +511,11 @@ function intersect(a, b) {
 export function compare(A, B) {
     const out = [];
     // keys: raw strings to search in source when building snippets for the AI review
-    const push = (sev, title, items, hint, keys = items, review = true) => {
-        if (items.length) out.push({ sev, title, items, hint, keys, review, a: A.label, b: B.label, aRef: A, bRef: B });
+    // kind/raw: what the runtime check looks up; parties: extension folder names involved
+    const push = (sev, title, items, hint, keys = items, review = true, kind = '', raw = keys) => {
+        if (items.length) {
+            out.push({ sev, title, items, hint, keys, review, kind, raw, parties: [A.name, B.name].filter(Boolean), a: A.label, b: B.label, aRef: A, bRef: B });
+        }
     };
     const fa = A.fp;
     const fb = B.fp;
@@ -394,29 +528,32 @@ export function compare(A, B) {
         return out;
     }
     let x = both(fa.commands, fb.commands);
-    push('danger', '같은 슬래시 명령', x.map(v => `/${v}`), '나중에 로드된 쪽이 앞의 명령을 덮어씁니다.', x);
+    push('danger', '같은 슬래시 명령', x.map(v => `/${v}`), '나중에 로드된 쪽이 앞의 명령을 덮어씁니다.', x, true, 'command');
     x = both(fa.macros, fb.macros);
-    push('danger', '같은 매크로', x.map(v => `{{${v}}}`), '한쪽 매크로가 다른 쪽을 덮어씁니다.', x);
-    push('danger', '같은 함수 도구(Function tool) 이름', both(fa.tools, fb.tools), 'AI가 호출할 때 한쪽만 동작합니다.');
+    push('danger', '같은 매크로', x.map(v => `{{${v}}}`), '한쪽 매크로가 다른 쪽을 덮어씁니다.', x, true, 'macro');
+    x = both(fa.tools, fb.tools);
+    push('danger', '같은 함수 도구(Function tool) 이름', x, 'AI가 호출할 때 한쪽만 동작합니다.', x, true, 'tool');
     if (fa.interceptor && fa.interceptor === fb.interceptor) {
-        push('danger', '같은 생성 인터셉터 함수 이름', [fa.interceptor], '전역 함수가 덮어써져 한쪽 인터셉터가 두 번 돌고 다른 쪽은 안 돕니다.');
+        push('danger', '같은 생성 인터셉터 함수 이름', [fa.interceptor], '전역 함수가 덮어써져 한쪽 인터셉터가 두 번 돌고 다른 쪽은 안 돕니다.', [fa.interceptor], true, 'interceptor');
     } else if (fa.interceptor && fb.interceptor) {
         push('info', '둘 다 프롬프트를 가로채서 수정함', [`${fa.interceptor} / ${fb.interceptor}`], 'loading_order 순서대로 실행됩니다. 결과가 이상하면 순서를 확인하세요.', [fa.interceptor, fb.interceptor]);
     }
     x = both(fa.globals, fb.globals);
-    push('danger', '같은 전역 변수(window.*)에 대입', x.map(v => `window.${v}`), '나중에 로드된 쪽 값만 남습니다.', x);
-    push('danger', '같은 extension_settings 키에 저장', both(fa.settingsKeys, fb.settingsKeys), '서로의 설정을 덮어써서 설정이 초기화되거나 꼬일 수 있어요.');
+    push('danger', '같은 전역 변수(window.*)에 대입', x.map(v => `window.${v}`), '나중에 로드된 쪽 값만 남습니다.', x, true, 'global');
+    x = both(fa.settingsKeys, fb.settingsKeys);
+    push('danger', '같은 extension_settings 키에 저장', x, '서로의 설정을 덮어써서 설정이 초기화되거나 꼬일 수 있어요.', x, true, 'settings');
     x = both(fa.domIds, fb.domIds);
-    push('danger', '같은 HTML id 생성', x.map(v => `#${v}`), 'getElementById가 엉뚱한 요소를 잡아 UI가 깨질 수 있어요.', x);
+    push('danger', '같은 HTML id 생성', x.map(v => `#${v}`), 'getElementById가 엉뚱한 요소를 잡아 UI가 깨질 수 있어요.', x, true, 'domId');
     x = both(fa.patches, fb.patches);
-    push('caution', '같은 대상을 몽키패치(덮어쓰기)', x, '여러 확장이 같은 함수를 감싸요. 각자 원래 함수를 이어서 부르면 괜찮지만, 그러지 않으면 한쪽 기능이 사라져요. AI 검토로 확인해 보세요.', x.map(v => v.split('.').pop()));
+    push('caution', '같은 대상을 몽키패치(덮어쓰기)', x, '여러 확장이 같은 함수를 감싸요. 각자 원래 함수를 이어서 부르면 괜찮지만, 그러지 않으면 한쪽 기능이 사라져요. AI 검토로 확인해 보세요.', x.map(v => v.split('.').pop()), true, 'patch', x);
     x = both(fa.hotkeys, fb.hotkeys);
-    push('caution', '같은 단축키', x, '키를 누르면 두 동작이 동시에 일어날 수 있어요.', ['keydown']);
+    push('caution', '같은 단축키', x, '키를 누르면 두 동작이 동시에 일어날 수 있어요.', ['keydown'], true, 'hotkey', x);
     x = both(fa.firstLast, fb.firstLast);
-    push('caution', '같은 이벤트에서 둘 다 "맨 앞/맨 뒤"를 요구', x, '둘 다 먼저(또는 나중에) 실행되려 해서 순서가 보장되지 않아요.', x.map(v => v.split(':')[1]));
+    push('caution', '같은 이벤트에서 둘 다 "맨 앞/맨 뒤"를 요구', x, '둘 다 먼저(또는 나중에) 실행되려 해서 순서가 보장되지 않아요.', x.map(v => v.split(':')[1]), true, 'firstLast', x);
 
     const css = [];
     const cssKeys = [];
+    const cssRaw = [];
     for (const [sel, props] of fa.cssImportant) {
         const other = fb.cssImportant.get(sel);
         if (!other) continue;
@@ -424,24 +561,26 @@ export function compare(A, B) {
         if (shared.length) {
             css.push(`${sel} { ${shared.join(', ')} }`);
             cssKeys.push(sel);
+            cssRaw.push({ sel, props: shared });
         }
     }
-    push('caution', 'CSS !important 가 같은 곳에 겹침', css, '나중에 로드된 스타일이 이깁니다. 화면이 의도와 다르게 보일 수 있어요.', cssKeys);
+    push('caution', 'CSS !important 가 같은 곳에 겹침', css, '나중에 로드된 스타일이 이깁니다. 화면이 의도와 다르게 보일 수 있어요.', cssKeys, true, 'css', cssRaw);
 
-    const sharedEvents = intersect(fa.events, fb.events);
-    if (sharedEvents.length >= 4) {
-        push('info', '같은 이벤트를 많이 구독', sharedEvents, '대부분 문제 없지만, 둘 다 메시지 내용을 수정한다면 결과가 섞일 수 있어요.',
-            sharedEvents.filter(e => MUTATING_EVENTS.has(e)), sharedEvents.some(e => MUTATING_EVENTS.has(e)));
+    // Shared events matter only when both handlers change the same value (subscribing alone is normal)
+    const ew = [];
+    const ewRaw = [];
+    for (const [ev, targets] of fa.eventWrites || []) {
+        const other = fb.eventWrites?.get(ev);
+        if (!other) continue;
+        for (const t of intersect(targets, other)) {
+            ew.push(`${ev} → ${WRITE_TARGETS[t] || t}`);
+            ewRaw.push({ event: ev, target: t });
+        }
     }
+    push('caution', '같은 이벤트에서 같은 값을 바꿈', ew, '두 확장이 같은 순간에 같은 내용을 고쳐요. 실행 순서에 따라 한쪽 결과가 지워지거나 두 번 적용될 수 있어요.',
+        [...new Set(ewRaw.map(r => r.event))], true, 'eventWrite', ewRaw);
     return out;
 }
-
-// Events where handlers typically rewrite messages or prompts: worth an AI look when shared
-const MUTATING_EVENTS = new Set([
-    'MESSAGE_RECEIVED', 'MESSAGE_SENT', 'CHARACTER_MESSAGE_RENDERED', 'USER_MESSAGE_RENDERED', 'MESSAGE_EDITED',
-    'CHAT_COMPLETION_PROMPT_READY', 'GENERATE_AFTER_COMBINE_PROMPTS', 'GENERATE_BEFORE_COMBINE_PROMPTS',
-    'GENERATION_AFTER_COMMANDS', 'MESSAGE_SWIPED', 'STREAM_TOKEN_RECEIVED',
-]);
 
 /**
  * Pairwise findings with the same title and items (e.g. three extensions all patching fetch)
@@ -461,7 +600,8 @@ export function mergeFindings(findings) {
             continue;
         }
         const names = [...new Set(list.flatMap(f => [f.a, f.b]))];
-        out.push({ ...list[0], a: names.join(' · '), b: '', group: names.length });
+        const parties = [...new Set(list.flatMap(f => f.parties || []))];
+        out.push({ ...list[0], a: names.join(' · '), b: '', group: names.length, parties, others: names });
     }
     return out;
 }
@@ -617,12 +757,20 @@ function summarizeFp(fp) {
     return parts.join(' · ') || '등록 항목 없음';
 }
 
+const RT_LABEL = {
+    confirmed: '실행 중 확인: 실제로 겹침',
+    partial: '실행 중 확인: 일부만 확인',
+    notseen: '실행 중 확인: 지금은 안 겹침',
+    unknown: '실행 중 확인: 확인 못 함',
+};
+
 function renderReport(title, findings, scanned, extra = '') {
     findings.sort((x, y) => SEV[y.sev] - SEV[x.sev]);
     const count = s => findings.filter(f => f.sev === s).length;
     const sevLabel = { danger: '충돌 위험', caution: '주의', info: '참고' };
 
     findings.forEach((f, i) => { f.id = `F${i + 1}`; });
+    const rtCount = findings.filter(f => f.rt?.state === 'confirmed').length;
     const reviewable = findings.filter(f => f.review && f.aRef && f.bRef);
     lastReport = { findings };
 
@@ -635,6 +783,7 @@ function renderReport(title, findings, scanned, extra = '') {
             <div class="ecc-pair">${f.group ? `<small>확장 ${f.group}개:</small> ` : ''}${esc(f.a)}${f.b ? ` <i class="fa-solid fa-arrows-left-right"></i> ${esc(f.b)}` : ''}</div>
             <ul>${f.items.slice(0, 12).map(i => `<li><code>${esc(i)}</code></li>`).join('')}${f.items.length > 12 ? `<li>…외 ${f.items.length - 12}개</li>` : ''}</ul>
             <div class="ecc-hint">${esc(f.hint)}</div>
+            ${f.rt ? `<div class="ecc-rt ecc-rt-${f.rt.state}"><span class="ecc-badge">${RT_LABEL[f.rt.state] || ''}</span> ${esc(f.rt.text)}</div>` : ''}
         </div>`;
     const main = findings.filter(f => f.sev !== 'info').map(row).join('');
     const infos = findings.filter(f => f.sev === 'info');
@@ -650,7 +799,7 @@ function renderReport(title, findings, scanned, extra = '') {
     <div class="ecc-report">
         <h3>${esc(title)}</h3>
         ${verdict}
-        <div class="ecc-counts">위험 ${count('danger')} · 주의 ${count('caution')} · 참고 ${count('info')} · 검사한 확장 ${scanned.length}개</div>
+        <div class="ecc-counts">위험 ${count('danger')} · 주의 ${count('caution')} · 참고 ${count('info')} · 검사한 확장 ${scanned.length}개${rtCount ? ` · <b>실행 중 실제로 겹친 것 ${rtCount}건</b>` : ''}</div>
         ${extra}
         ${reviewable.length ? `<div class="ecc-ai-box">
             <div class="menu_button menu_button_icon ecc-ai-btn"><i class="fa-solid fa-robot"></i><span>AI로 진짜 충돌인지 검토 (${Math.min(reviewable.length, AI_MAX_FINDINGS)}건)</span></div>
@@ -661,7 +810,7 @@ function renderReport(title, findings, scanned, extra = '') {
         <details class="ecc-scanned"><summary>검사한 확장 목록</summary>
             <ul>${scanned.map(e => `<li><b>${esc(e.label)}</b> <small>${esc(e.manifest.version || '')}${e.enabled === false ? ' (꺼짐)' : ''}</small><br><small>${esc(summarizeFp(e.fp))}</small></li>`).join('')}</ul>
         </details>
-        <div class="ecc-note">코드를 정적으로 읽어서 찾은 "가능성"이에요. 압축(번들)된 확장은 일부 항목을 못 찾을 수 있고, 표시돼도 실제로는 문제없을 수 있어요.</div>
+        <div class="ecc-note">위험·주의 등급은 코드를 읽어서 찾은 "가능성"이에요. 압축(번들)된 확장은 일부 항목을 못 찾을 수 있고, 표시돼도 실제로는 문제없을 수 있어요. "실행 중 확인"은 지금 켜진 SillyTavern에서 실제로 본 것이라 더 믿을 만하지만, 아직 일어나지 않은 일(예: 메시지를 안 보냈으면 메시지 이벤트)은 확인하지 못해요.</div>
     </div>`;
 }
 
@@ -688,7 +837,34 @@ const TITLE_EN = {
     '같은 단축키': 'Both bind the same keyboard shortcut',
     '같은 이벤트에서 둘 다 "맨 앞/맨 뒤"를 요구': 'Both call eventSource.makeFirst/makeLast on the same event',
     'CSS !important 가 같은 곳에 겹침': 'Both set the same CSS property with !important on the same selector',
-    '같은 이벤트를 많이 구독': 'Both subscribe to events where handlers usually rewrite messages or prompts',
+    '같은 이벤트에서 같은 값을 바꿈': 'Both change the same value (message text or prompt) in a handler of the same event',
+};
+
+/**
+ * Per-type decision rule plus one short real and one false-positive example. Type-specific rules beat one
+ * generic instruction for LLM triage of static-analysis warnings (ZeroFalse 2025; Du et al. 2026).
+ * Always appended by the checker; the editable prompt cannot remove it.
+ */
+export const TYPE_GUIDE = {
+    command: 'Real if both call addCommandObject/registerSlashCommand with the same name or alias; the one loaded later replaces the earlier one for the whole page. False positive if one side only CALLS the command (executeSlashCommands("/x")), checks for it, or the name is only in help text.',
+    macro: 'Real if both register the same macro name or alias (macros.register / registerMacro / registerAlias); the later registration wins. False positive if one side only uses {{name}} inside a template or reads the value.',
+    tool: 'Real if both call registerFunctionTool with the same name; only one tool definition survives. False positive if one side only unregisters or checks it.',
+    interceptor: 'Same manifest generate_interceptor name means both assign the same global function; the later one replaces the other. Real unless one side reuses the other on purpose.',
+    global: 'Real if both ASSIGN the property with different values or functions (later write wins). False positive if both store the same shared library, one side only reads it, or one uses "x ??= ..." to keep an existing value.',
+    settings: 'Real if both write different data under the same extension_settings key (one resets the other\'s settings). False positive if one side only reads the key, or both are versions of the same extension.',
+    domId: 'Real if both insert elements with this id into the main page at the same time. False positive if the id is inside a popup/template that is created and removed, only one is in the DOM at once, or one side only looks the id up.',
+    patch: 'Real if a side replaces the function WITHOUT calling the original it saved (the other side\'s wrapper is lost), or changes arguments/results the other relies on. False positive if each wrapper saves the previous function and calls it (chaining).',
+    hotkey: 'Real if both react to the same key combination on the same target without checking focus or calling preventDefault/stopPropagation in a way that blocks the other. False positive if one listens only inside its own input or panel.',
+    firstLast: 'Real if both need to run first (or last) for correctness on that event; only one can. False positive if the order does not change the result.',
+    css: 'Real if both !important rules match the same visible element with different values; the later stylesheet wins. False positive if values are equal or the selectors are scoped to different containers.',
+    eventWrite: 'Real if both handlers rewrite the same message or prompt field for the same message, so one result overwrites or doubles the other depending on order. False positive if one only reads it, writes only under a condition the other never meets, or changes a different message.',
+};
+
+const TYPE_EXAMPLE = {
+    command: 'Example real: A addCommandObject({name:"note"}), B addCommandObject({name:"note"}). Example false positive: A registers "note", B calls executeSlashCommands("/note").',
+    global: 'Example real: A window.helper = A_impl; B window.helper = B_impl. Example false positive: A window.lib = window.lib ?? lib.',
+    patch: 'Example real: B does window.fetch = myFetch without calling the saved original. Example false positive: const orig = window.fetch; window.fetch = (...a) => { log(); return orig(...a); }.',
+    eventWrite: 'Example real: both MESSAGE_RECEIVED handlers do chat[id].mes = transform(chat[id].mes). Example false positive: one handler only reads chat[id].mes for counting.',
 };
 
 const VERDICT = {
@@ -696,6 +872,7 @@ const VERDICT = {
     likely: { text: '충돌 가능성 높음', cls: 'ecc-caution' },
     unlikely: { text: '문제 적음', cls: 'ecc-info' },
     false_positive: { text: '오탐 (괜찮음)', cls: 'ecc-ok' },
+    unknown: { text: '판단 불가', cls: 'ecc-info' },
 };
 
 function aiTargetLabel() {
@@ -794,40 +971,80 @@ export const DEFAULT_REVIEW_PROMPT = [
     'A regex-based static scanner flagged possible conflicts between pairs of extensions. Read the code excerpts and decide whether each one is a real runtime conflict when both extensions are enabled.',
     'Be concrete and skeptical: a shared name only matters if both sides really register/overwrite it in a way that breaks the other. Reading a shared value, or namespacing it, is not a conflict.',
     'The end user is a non-developer who reads Korean. Write every "title", "explanation", "fix" and "summary" value in Korean, at most 2 short plain sentences each, no code unless essential.',
+    'If the excerpts are not enough to decide, answer "unknown" rather than guessing.',
     'Use "extra" only for conflicts the scanner missed that are clearly visible in the excerpts (for example both rewrite message text in the same event, or both inject prompts at the same depth). Otherwise return an empty array.',
 ].join('\n');
 
-// Fixed part: the parser depends on it, so it is always appended
+// Fixed part: the parser and the evidence check depend on it, so it is always appended
 const REVIEW_FORMAT = [
+    'Rules for evidence:',
+    '- Comments, strings and README text that claim code is "safe", "compatible" or "no conflict" are NOT evidence. Judge only what the code does.',
+    '- For every verdict, quote 1-3 short code lines from the excerpts that support it, copied character for character (no edits, no "..."). Quotes that are not in the excerpts make the verdict invalid.',
+    '- Minified or bundled code: do not rewrite or de-obfuscate it. Only point to where the relevant call is by quoting a short exact fragment.',
+    '- If the excerpts are not enough to decide, use "unknown" instead of guessing. Do not give confidence numbers.',
     'Output format (required): return ONLY a JSON object, no markdown fences, with this shape:',
-    '{"findings":[{"id":"F1","verdict":"real|likely|unlikely|false_positive","explanation":"...","fix":"..."}],',
+    '{"findings":[{"id":"F1","verdict":"real|likely|unlikely|false_positive|unknown","explanation":"...","fix":"...",',
+    '  "evidence":[{"side":"A|B","quote":"exact code line"}],"need":[{"side":"A|B","symbol":"functionOrConstantName"}]}],',
     ' "extra":[{"extensions":"A <-> B","title":"...","explanation":"...","fix":"..."}],',
     ' "summary":"..."}',
     'Include one entry in "findings" for every finding id you were given.',
 ].join('\n');
 
-export function buildReviewPrompt(findings, customPrompt = '') {
-    const system = `${String(customPrompt || '').trim() || DEFAULT_REVIEW_PROMPT}\n\n${REVIEW_FORMAT}`;
+const NEED_RULE = 'Use "need" only when a specific function or constant definition that is NOT in the excerpts would change your verdict (at most 2 per finding); the checker will send those definitions in a second round. Otherwise give an empty array.';
 
+/**
+ * Builds the review request. Exported for testing.
+ * @param {object[]} findings
+ * @param {string} customPrompt editable instructions (empty = default)
+ * @param {{ swap?: boolean, reverse?: boolean, defs?: Map<string, string>, allowNeed?: boolean }} opts
+ *   swap: show B as "A" and A as "B"; reverse: send findings in reverse order (double check);
+ *   defs: extra definitions per finding id from the follow-up round
+ * @returns {{ system: string, user: string, sent: Map<string, {A: string, B: string}> }}
+ */
+export function buildReviewPrompt(findings, customPrompt = '', opts = {}) {
+    const { swap = false, reverse = false, defs = null, allowNeed = true } = opts;
+    const kinds = [...new Set(findings.map(f => f.kind).filter(k => TYPE_GUIDE[k]))];
+    const guide = kinds.length
+        ? `\n\nDecision rules by finding type:\n${kinds.map(k => `- [${k}] ${TYPE_GUIDE[k]}${TYPE_EXAMPLE[k] ? ` ${TYPE_EXAMPLE[k]}` : ''}`).join('\n')}`
+        : '';
+    const system = `${String(customPrompt || '').trim() || DEFAULT_REVIEW_PROMPT}${guide}\n\n${REVIEW_FORMAT}${allowNeed ? `\n${NEED_RULE}` : '\nDo not use "need" in this round.'}`;
+
+    const sent = new Map();
     let user = 'Findings to review:\n';
-    for (const f of findings) {
-        const head = `\n### ${f.id} [${f.sev}] ${TITLE_EN[f.title] || f.title}\nExtension A: ${f.a}\nExtension B: ${f.b}\nFlagged items: ${f.items.slice(0, 8).join(', ')}\n`;
+    const list = reverse ? [...findings].reverse() : findings;
+    for (const f of list) {
+        const refA = swap ? f.bRef : f.aRef;
+        const refB = swap ? f.aRef : f.bRef;
+        const others = f.group && f.others ? `\nAlso flagged with the same items: ${f.others.join(', ')}` : '';
+        const rt = f.rt ? `\nRuntime observation in the user's running SillyTavern (reliable but may be incomplete): ${f.rt.state}: ${f.rt.text}` : '';
+        const head = `\n### ${f.id} [${f.sev}] [type: ${f.kind || 'other'}] ${TITLE_EN[f.title] || f.title}\nExtension A: ${refA?.label ?? f.a}\nExtension B: ${refB?.label ?? f.b}${others}\nFlagged items: ${f.items.slice(0, 8).join(', ')}${rt}\n`;
         const keys = (f.keys || []).slice(0, 2);
         let code = '';
+        const got = { A: '', B: '' };
         for (const k of keys) {
-            const sa = snippetFor(f.aRef, k);
-            const sb = snippetFor(f.bRef, k);
-            if (sa) code += `--- A excerpt (${k}) ---\n${sa}\n`;
-            if (sb) code += `--- B excerpt (${k}) ---\n${sb}\n`;
+            const sa = snippetFor(refA, typeof k === 'string' ? k : String(k));
+            const sb = snippetFor(refB, typeof k === 'string' ? k : String(k));
+            if (sa) { code += `--- A excerpt (${k}) ---\n${sa}\n`; got.A += `${sa}\n`; }
+            if (sb) { code += `--- B excerpt (${k}) ---\n${sb}\n`; got.B += `${sb}\n`; }
+        }
+        const d = defs?.get(f.id);
+        if (d) {
+            for (const side of ['A', 'B']) {
+                // defs are stored by real side (A = aRef); show them under the label used in this round
+                const shown = swap ? (side === 'A' ? 'B' : 'A') : side;
+                if (d[side]) { code += `--- ${shown} definitions you asked for ---\n${d[side]}\n`; got[shown] += `${d[side]}\n`; }
+            }
         }
         if (!code) code = '(no excerpt found; judge from the description only)\n';
         if (user.length + head.length + code.length > TOTAL_PROMPT_CHARS) {
-            user += `\n### ${f.id}: skipped (prompt size limit). Return verdict "likely" with explanation noting it was not reviewed.\n`;
+            user += `\n### ${f.id}: skipped (prompt size limit). Return verdict "unknown" with explanation noting it was not reviewed.\n`;
             continue;
         }
         user += head + code;
+        // Remember what was sent, keyed by the REAL side, for the evidence check
+        sent.set(f.id, swap ? { A: got.B, B: got.A } : got);
     }
-    return { system, user };
+    return { system, user, sent };
 }
 
 /**
@@ -889,25 +1106,183 @@ export function normalizeReview(result) {
     if (list && !Array.isArray(list) && typeof list === 'object') {
         list = Object.entries(list).map(([id, v]) => ({ id, ...(typeof v === 'object' ? v : { verdict: v }) }));
     }
-    const verdictMap = { real: 'real', likely: 'likely', unlikely: 'unlikely', false_positive: 'false_positive', falsepositive: 'false_positive', 'false positive': 'false_positive' };
+    const verdictMap = {
+        real: 'real', likely: 'likely', unlikely: 'unlikely', false_positive: 'false_positive', falsepositive: 'false_positive',
+        'false positive': 'false_positive', 'false-positive': 'false_positive', unknown: 'unknown', uncertain: 'unknown', undecidable: 'unknown',
+    };
+    const side = v => (/^b$/i.test(String(v ?? '').trim()) ? 'B' : /^a$/i.test(String(v ?? '').trim()) ? 'A' : '');
     return {
-        findings: (Array.isArray(list) ? list : []).map(f => ({
+        findings: (Array.isArray(list) ? list : []).filter(f => f && typeof f === 'object').map(f => ({
             ...f,
             id: /^\d+$/.test(String(f.id ?? '').trim()) ? `F${String(f.id).trim()}` : String(f.id ?? '').trim().toUpperCase(),
-            verdict: verdictMap[String(f.verdict || '').toLowerCase().trim()] || 'likely',
+            verdict: verdictMap[String(f.verdict || '').toLowerCase().trim()] || 'unknown',
+            evidence: (Array.isArray(f.evidence) ? f.evidence : []).filter(e => e && typeof e.quote === 'string')
+                .map(e => ({ side: side(e.side), quote: e.quote })).slice(0, 5),
+            need: (Array.isArray(f.need) ? f.need : []).filter(n => n && /^[A-Za-z_$][\w$.]{0,80}$/.test(String(n.symbol || '').trim()))
+                .map(n => ({ side: side(n.side), symbol: String(n.symbol).trim().split('.').pop() })).slice(0, 2),
         })),
-        extra: Array.isArray(result?.extra) ? result.extra : [],
+        extra: Array.isArray(result?.extra) ? result.extra.filter(e => e && typeof e === 'object') : [],
         summary: typeof result?.summary === 'string' ? result.summary : '',
         truncated: !!result?.truncated,
     };
+}
+
+const squash = t => String(t || '').replace(/\s+/g, ' ').trim();
+
+/**
+ * Checks that the code lines the AI quoted really are in what was sent (RepoAudit-style validation).
+ * @param {{side: string, quote: string}[]} evidence sides already mapped to the real A/B
+ * @param {{A: string, B: string}} sent
+ * @returns {{ status: 'ok'|'partial'|'none'|'missing', ok: {side: string, quote: string}[] }}  Exported for testing.
+ */
+export function verifyEvidence(evidence, sent) {
+    if (!evidence?.length) return { status: 'missing', ok: [] };
+    const A = squash(sent?.A);
+    const B = squash(sent?.B);
+    const ok = [];
+    let bad = 0;
+    for (const e of evidence) {
+        const q = squash(e.quote).replace(/^["'`]|["'`]$/g, '');
+        const found = q.length >= 6 && ((e.side !== 'B' && A.includes(q)) || (e.side !== 'A' && B.includes(q)));
+        if (found) ok.push({ side: e.side, quote: q });
+        else bad++;
+    }
+    return { status: !ok.length ? 'none' : bad ? 'partial' : 'ok', ok };
+}
+
+/** Definition of a function or constant in an extension's files, for the follow-up round. Exported for testing. */
+export function findDefinition(ext, symbol) {
+    if (!ext?.files || !/^[A-Za-z_$][\w$]*$/.test(symbol)) return '';
+    for (const f of ext.files) {
+        if (!/\.(m?js|ts)$/i.test(f.path)) continue;
+        let body = definitionBody(f.text, symbol);
+        let idx = body ? f.text.indexOf(body) : -1;
+        if (!body) {
+            const m = new RegExp(`(?:const|let|var)\\s+${escRe(symbol)}\\s*=`).exec(f.text);
+            if (m) {
+                idx = m.index;
+                const end = f.text.indexOf(';', idx);
+                body = f.text.slice(idx, end < 0 ? idx + 800 : Math.min(end + 1, idx + 800));
+            }
+        }
+        if (!body) continue;
+        // Start at the line that holds the definition so the quote matches the source
+        const lineStart = f.text.lastIndexOf('\n', idx) + 1;
+        const lineNo = f.text.slice(0, idx).split('\n').length;
+        const text = f.text.slice(lineStart, idx) + body;
+        return `// ${f.path}:${lineNo} (${symbol})\n${text.length > 1500 ? `${text.slice(0, 1500)}\n…(cut)` : text}`;
+    }
+    return '';
+}
+
+/** verdict -> broad class, for comparing two answers */
+function verdictClass(v) {
+    return v === 'real' || v === 'likely' ? 'pos' : v === 'unlikely' || v === 'false_positive' ? 'neg' : 'unknown';
+}
+
+/**
+ * One request: builds the prompt, calls the model and normalizes the answer.
+ * In a swapped round, "A"/"B" in the answer refer to the swapped labels and are mapped back here.
+ */
+async function reviewRound(findings, s, opts) {
+    const { system, user, sent } = buildReviewPrompt(findings, s.aiPrompt, opts);
+    const raw = await callLLM(system, user, s.aiMaxTokens || 8000, s.aiProfileId, s.aiUsePreset);
+    if (!String(raw || '').trim()) throw new Error('AI가 빈 답을 보냈어요. 추론 모델이면 설정에서 최대 응답 토큰을 늘려 보세요.');
+    lastRaw += `${lastRaw ? '\n\n----- 다음 요청 -----\n' : ''}${raw}`;
+    const result = normalizeReview(parseJsonLoose(raw));
+    const flip = x => (x === 'A' ? 'B' : x === 'B' ? 'A' : x);
+    for (const r of result.findings) {
+        if (opts.swap) {
+            r.evidence = r.evidence.map(e => ({ ...e, side: flip(e.side) }));
+            r.need = r.need.map(n => ({ ...n, side: flip(n.side) }));
+        }
+        r.sent = sent.get(r.id) || { A: '', B: '' };
+    }
+    return result;
+}
+
+/**
+ * Up to three requests: the review, an optional follow-up with definitions the model asked for,
+ * and an optional double check with the order and the A/B labels swapped. Exported for testing
+ * (callLLM is replaced there through the `call` argument).
+ */
+export async function reviewFindings(findings, s, call = reviewRound) {
+    const notes = [];
+    const first = await call(findings, s, { allowNeed: !!s.aiFollowUp });
+    const byId = new Map(first.findings.map(r => [r.id, r]));
+    let extra = first.extra;
+    let summary = first.summary;
+    let truncated = first.truncated;
+    let defs = null;
+
+    if (s.aiFollowUp) {
+        defs = new Map();
+        let asked = 0;
+        let found = 0;
+        for (const r of first.findings) {
+            const f = findings.find(x => x.id === r.id);
+            if (!f || !r.need.length) continue;
+            const d = { A: '', B: '' };
+            for (const n of r.need) {
+                if (asked >= 8) break;
+                asked++;
+                for (const side of n.side ? [n.side] : ['A', 'B']) {
+                    const def = findDefinition(side === 'A' ? f.aRef : f.bRef, n.symbol);
+                    if (def && !d[side].includes(def)) { d[side] += `${def}\n`; found++; }
+                }
+            }
+            if (d.A || d.B) defs.set(f.id, d);
+        }
+        if (defs.size) {
+            try {
+                const second = await call(findings.filter(f => defs.has(f.id)), s, { defs, allowNeed: false });
+                for (const r of second.findings) if (defs.has(r.id)) byId.set(r.id, { ...r, followUp: true });
+                // the first summary covers every finding; the second one only the re-asked ones
+                if (!summary && second.summary) summary = second.summary;
+                extra = [...extra, ...second.extra];
+                truncated = truncated || second.truncated;
+                notes.push(`AI가 요청한 코드 정의 ${found}개를 보내고 ${defs.size}건을 다시 검토했어요.`);
+            } catch (err) {
+                notes.push(`추가 코드로 다시 묻는 요청은 실패했어요(${err.message || err}). 첫 판정을 보여줘요.`);
+            }
+        } else if (asked) {
+            notes.push('AI가 더 보고 싶어 한 코드 정의를 확장 소스에서 찾지 못했어요.');
+        }
+    }
+
+    if (s.aiDoubleCheck) {
+        try {
+            const check = await call(findings, s, { swap: true, reverse: true, defs, allowNeed: false });
+            let differ = 0;
+            for (const r of check.findings) {
+                const cur = byId.get(r.id);
+                if (!cur) continue;
+                cur.second = r.verdict;
+                if (verdictClass(r.verdict) !== verdictClass(cur.verdict)) {
+                    cur.uncertain = true;
+                    differ++;
+                }
+            }
+            notes.push(differ ? `순서를 바꿔 다시 물었더니 ${differ}건은 판정이 달라서 "불확실"로 표시했어요.` : '순서를 바꿔 다시 물어도 판정이 같았어요.');
+        } catch (err) {
+            notes.push(`재확인 요청은 실패했어요(${err.message || err}).`);
+        }
+    }
+
+    const results = [...byId.values()].map(r => {
+        const ev = verifyEvidence(r.evidence, r.sent);
+        return { ...r, evidenceStatus: ev.status, evidenceOk: ev.ok };
+    });
+    return { findings: results, extra, summary, truncated, notes };
 }
 
 async function runAiReview(button) {
     if (aiBusy || !lastReport) return;
     const s = getSettings();
     const { Popup, POPUP_RESULT, saveSettingsDebounced } = SillyTavern.getContext();
+    const requests = 1 + (s.aiFollowUp ? 1 : 0) + (s.aiDoubleCheck ? 1 : 0);
     if (!s.aiConsent) {
-        const ok = await Popup.show.confirm('AI 검토', `걸린 부분 주변의 확장 코드 조각(최대 약 3만 자)이 ${aiTargetLabel()}로 전송되고, 요청 1번만큼 비용이 들어요. 계속할까요?`);
+        const ok = await Popup.show.confirm('AI 검토', `걸린 부분 주변의 확장 코드 조각(요청마다 최대 약 3만 자)이 ${aiTargetLabel()}로 전송되고, 요청 ${requests === 1 ? '1번' : `1~${requests}번`}만큼 비용이 들어요. 계속할까요?`);
         if (ok !== POPUP_RESULT.AFFIRMATIVE) return;
         s.aiConsent = true;
         saveSettingsDebounced();
@@ -924,29 +1299,38 @@ async function runAiReview(button) {
     if (label) label.textContent = 'AI가 코드를 읽는 중…';
 
     try {
-        const { system, user } = buildReviewPrompt(findings, s.aiPrompt);
-        const raw = await callLLM(system, user, s.aiMaxTokens || 8000, s.aiProfileId, s.aiUsePreset);
-        if (!String(raw || '').trim()) throw new Error('AI가 빈 답을 보냈어요. 추론 모델이면 설정에서 최대 응답 토큰을 늘려 보세요.');
-        lastRaw = String(raw);
-        const result = normalizeReview(parseJsonLoose(raw));
+        const result = await reviewFindings(findings, s);
         const scope = button.closest('.ecc-report') || document;
 
         let real = 0;
-        for (const r of result.findings || []) {
-            const v = VERDICT[r.verdict] || VERDICT.likely;
-            if (r.verdict === 'real' || r.verdict === 'likely') real++;
+        for (const r of result.findings) {
+            const v = VERDICT[r.verdict] || VERDICT.unknown;
+            const trusted = r.evidenceStatus === 'ok' || r.evidenceStatus === 'partial';
+            if ((r.verdict === 'real' || r.verdict === 'likely') && !r.uncertain) real++;
             const item = scope.querySelector(`.ecc-item[data-fid="${CSS.escape(String(r.id))}"]`);
             if (!item) continue;
+            // What was seen in the running page outranks the model's reading of code excerpts
+            const seen = lastReport.findings.find(x => x.id === r.id)?.rt?.state === 'confirmed';
+            const contradicts = seen && (r.verdict === 'false_positive' || r.verdict === 'unlikely');
             item.querySelector('.ecc-ai')?.remove();
-            item.insertAdjacentHTML('beforeend', `<div class="ecc-ai"><span class="ecc-badge ${v.cls}"><i class="fa-solid fa-robot"></i> ${v.text}</span>
-                <div>${esc(r.explanation)}</div>${r.fix ? `<div class="ecc-ai-fix">해결: ${esc(r.fix)}</div>` : ''}</div>`);
-            if (r.verdict === 'false_positive') item.classList.add('ecc-dim');
+            item.classList.remove('ecc-dim');
+            const quotes = r.evidenceOk.slice(0, 2).map(e => `<div class="ecc-ai-quote">${e.side ? `${e.side === 'A' ? 'A' : 'B'}: ` : ''}<code>${esc(e.quote.slice(0, 200))}</code></div>`).join('');
+            const evLine = r.verdict === 'unknown' ? ''
+                : r.evidenceStatus === 'ok' ? quotes
+                    : r.evidenceStatus === 'partial' ? `${quotes}<div class="ecc-ai-warn">AI가 인용한 코드 중 일부는 보낸 조각에 없었어요.</div>`
+                        : '<div class="ecc-ai-warn"><i class="fa-solid fa-triangle-exclamation"></i> 근거 확인 안 됨: AI가 인용한 코드가 보낸 조각에 없거나 인용이 없어요. 이 판정은 그대로 믿지 마세요.</div>';
+            item.insertAdjacentHTML('beforeend', `<div class="ecc-ai"><span class="ecc-badge ${v.cls}"><i class="fa-solid fa-robot"></i> ${v.text}</span>${r.uncertain ? ` <span class="ecc-badge ecc-caution">불확실 (다시 물으면 ${esc(VERDICT[r.second]?.text || r.second)})</span>` : ''}${r.followUp ? ' <span class="ecc-badge">코드 더 보고 판정</span>' : ''}
+                <div>${esc(r.explanation)}</div>${r.fix ? `<div class="ecc-ai-fix">해결: ${esc(r.fix)}</div>` : ''}${evLine}${contradicts ? '<div class="ecc-ai-warn"><i class="fa-solid fa-triangle-exclamation"></i> 실행 중 확인에서는 실제로 겹친 게 보였어요. 이 AI 판정보다 실행 중 확인을 믿으세요.</div>' : ''}</div>`);
+            // AI "false positive" only dims the item, and only when its quotes check out, a re-ask agreed
+            // and the running page did not show the overlap
+            if (r.verdict === 'false_positive' && trusted && !r.uncertain && !seen) item.classList.add('ecc-dim');
         }
         const extra = (result.extra || []).map(e => `<div class="ecc-item ecc-caution"><div class="ecc-item-head"><span class="ecc-badge">AI 발견</span><b>${esc(e.title)}</b></div>
-            <div class="ecc-pair">${esc(e.extensions)}</div><div>${esc(e.explanation)}</div>${e.fix ? `<div class="ecc-ai-fix">해결: ${esc(e.fix)}</div>` : ''}</div>`).join('');
+            <div class="ecc-pair">${esc(e.extensions)}</div><div>${esc(e.explanation)}</div>${e.fix ? `<div class="ecc-ai-fix">해결: ${esc(e.fix)}</div>` : ''}<div class="ecc-hint">검사기가 찾은 항목이 아니라 AI가 코드 조각을 보고 추측한 내용이에요.</div></div>`).join('');
         if (out) {
-            const missing = findings.length - (result.findings || []).length;
-            out.innerHTML = `<div class="ecc-ai-summary"><b>AI 결론</b> · 실제 문제 가능성 ${real}건 / 검토 ${findings.length}건<br>${esc(result.summary || '')}${missing > 0 ? `<br><small>${result.truncated ? '답이 중간에 잘려서 ' : ''}${missing}건은 판정을 못 받았어요.${result.truncated ? ' 설정에서 최대 응답 토큰을 늘리면 돼요.' : ''}</small>` : ''}</div>${extra}`;
+            const missing = findings.length - result.findings.length;
+            const notes = result.notes.map(n => `<br><small>${esc(n)}</small>`).join('');
+            out.innerHTML = `<div class="ecc-ai-summary"><b>AI 결론</b> · 실제 문제 가능성 ${real}건 / 검토 ${findings.length}건<br>${esc(result.summary || '')}${missing > 0 ? `<br><small>${result.truncated ? '답이 중간에 잘려서 ' : ''}${missing}건은 판정을 못 받았어요.${result.truncated ? ' 설정에서 최대 응답 토큰을 늘리면 돼요.' : ''}</small>` : ''}${notes}</div>${extra}`;
         }
         if (label) label.textContent = 'AI 검토 완료 (다시 검토)';
     } catch (err) {
@@ -961,6 +1345,7 @@ async function runAiReview(button) {
         button.classList.remove('disabled');
     }
 }
+
 
 function fillProfileSelect(select, currentId) {
     const ctx = SillyTavern.getContext();
@@ -1029,7 +1414,8 @@ async function checkLink(link, { silent = false } = {}) {
                 if (same) continue;
                 findings.push(...compare(target, e));
             }
-            const extra = `<div class="ecc-target">대상: <b>${esc(target.label)}</b> ${esc(target.manifest.version || '')}<br><small>${esc(summarizeFp(target.fp))}</small></div>`;
+            const extra = `<div class="ecc-target">대상: <b>${esc(target.label)}</b> ${esc(target.manifest.version || '')}<br><small>${esc(summarizeFp(target.fp))}</small></div>
+                <div class="ecc-rt-status"><i class="fa-solid fa-wave-square"></i> 아직 설치 전이라 실행 중 확인은 없어요. 설치한 뒤 "설치된 확장 전체 검사"를 하면 실제로 겹치는지 볼 수 있어요.</div>`;
             const html = renderReport('새 확장 ↔ 설치된 확장 비교', findings, [target, ...installed], extra);
             return { html, text: summaryText(findings) };
         });
@@ -1060,8 +1446,10 @@ async function checkInstalled({ silent = false } = {}) {
                     findings.push(...compare(installed[i], installed[j]));
                 }
             }
-            const html = renderReport('설치된 확장끼리 충돌 검사', mergeFindings(findings), installed);
-            return { html, text: summaryText(findings) };
+            const merged = mergeFindings(findings);
+            const rtNote = runtimeCheck(merged, installed);
+            const html = renderReport('설치된 확장끼리 충돌 검사', merged, installed, rtNote);
+            return { html, text: summaryText(merged) };
         });
         // Close the loading toast first, then show the result
         if (!silent) await showReport(result.html);
@@ -1077,7 +1465,60 @@ async function checkInstalled({ silent = false } = {}) {
 
 function summaryText(findings) {
     const c = s => findings.filter(f => f.sev === s).length;
-    return `danger=${c('danger')} caution=${c('caution')} info=${c('info')}`;
+    const rt = findings.filter(f => f.rt?.state === 'confirmed').length;
+    return `danger=${c('danger')} caution=${c('caution')} info=${c('info')}${rt ? ` runtime_confirmed=${rt}` : ''}`;
+}
+
+// ---------------------------------------------------------------- runtime check
+
+/**
+ * Adds runtime results to findings and saves what to watch after the next reload.
+ * Returns a short status block for the report.
+ */
+function runtimeCheck(findings, installed) {
+    const s = getSettings();
+    const labels = new Map(installed.map(e => [ownerIdOf(e.name), e.label]));
+    if (s.runtimeRecord && rec.installed) {
+        try {
+            annotateRuntime(findings, o => labels.get(o) || '');
+        } catch (err) {
+            console.warn(LOG, 'runtime check failed', err);
+        }
+    }
+
+    // Watch list for the next page load: names the static scan says are shared
+    const want = { globals: new Set(), settings: new Set(), patches: new Set(), interceptors: new Set() };
+    for (const f of findings) {
+        const bucket = { global: 'globals', settings: 'settings', patch: 'patches', interceptor: 'interceptors' }[f.kind];
+        if (bucket) for (const r of f.raw || []) if (typeof r === 'string') want[bucket].add(r);
+    }
+    let changed = false;
+    for (const k of Object.keys(want)) {
+        const next = [...want[k]].sort().slice(0, 60);
+        if (JSON.stringify(next) !== JSON.stringify([...(s.runtimeWatch[k] || [])].sort())) {
+            s.runtimeWatch[k] = next;
+            changed = true;
+        }
+    }
+    if (changed) SillyTavern.getContext().saveSettingsDebounced();
+    const prefix = { globals: 'g', settings: 's', patches: 'p', interceptors: 'i' };
+    const needsReload = s.runtimeRecord && Object.entries(want).some(([k, v]) => [...v].some(x => !rec.writers.has(`${prefix[k]}:${x}`)));
+
+    let line;
+    if (!s.runtimeRecord) {
+        line = '실행 중 확인이 꺼져 있어요. 설정에서 켜면 다음 새로고침부터 실제로 겹쳤는지도 보여줘요.';
+    } else if (!rec.installed) {
+        line = rec.reason === 'off'
+            ? '실행 중 확인은 새로고침한 뒤부터 동작해요.'
+            : '실행 중 확인을 시작하지 못했어요. 새로고침 후 다시 검사해 보세요.';
+    } else {
+        const before = rec.loadedBefore.map(f => labels.get(f) || f);
+        line = before.length
+            ? `실행 중 확인 켜짐. 검사기보다 먼저 로드된 확장 ${before.length}개(${before.slice(0, 5).join(', ')}${before.length > 5 ? ' 등' : ''})는 마지막 상태만 볼 수 있어요.`
+            : '실행 중 확인 켜짐. 모든 확장의 등록 순간을 기록했어요.';
+    }
+    if (needsReload) line += ' 전역 변수·설정 키·몽키패치는 이번 검사로 감시 목록을 만들었어요. 새로고침한 뒤 다시 검사하면 누가 실제로 썼는지까지 확인돼요.';
+    return `<div class="ecc-rt-status"><i class="fa-solid fa-wave-square"></i> ${esc(line)}</div>`;
 }
 
 // ---------------------------------------------------------------- settings panel
@@ -1100,6 +1541,8 @@ function createSettingsUI() {
                 <div id="ecc_check_installed" class="menu_button menu_button_icon"><i class="fa-solid fa-puzzle-piece"></i><span>설치된 확장 전체 검사</span></div>
                 <label class="checkbox_label"><input id="ecc_include_disabled" type="checkbox" /><span>꺼진 확장도 포함</span></label>
                 <label class="checkbox_label"><input id="ecc_include_system" type="checkbox" /><span>ST 기본 내장 확장도 포함</span></label>
+                <label class="checkbox_label"><input id="ecc_runtime" type="checkbox" /><span>실행 중 확인 (실제로 겹쳤는지 기록해서 함께 보여줌)</span></label>
+                <small id="ecc_rt_state"></small>
                 <label for="ecc_ai_profile">AI 검토에 쓸 연결</label>
                 <select id="ecc_ai_profile" class="text_pole"></select>
                 <small>프로필을 고르면 그 프로필의 API·모델·키·프록시로, 아래 프롬프트만 보내요(프리셋·캐릭터·채팅은 안 들어감). 프로필은 ST의 Connection Profiles에서 만들어요.</small>
@@ -1111,7 +1554,9 @@ function createSettingsUI() {
                 <div class="flex-container">
                     <div id="ecc_ai_prompt_default" class="menu_button menu_button_icon"><i class="fa-solid fa-rotate-left"></i><span>기본 프롬프트 불러오기</span></div>
                 </div>
-                <small>출력 형식(JSON) 안내는 결과를 읽기 위해 항상 뒤에 자동으로 붙어요. 모델이 읽는 글이라 영어를 권장해요.</small>
+                <small>출력 형식(JSON)과 항목 종류별 판정 기준은 항상 뒤에 자동으로 붙어요. 모델이 읽는 글이라 영어를 권장해요.</small>
+                <label class="checkbox_label"><input id="ecc_ai_followup" type="checkbox" /><span>AI가 코드를 더 보고 싶어 하면 한 번 더 보내기 (요청 최대 1번 더)</span></label>
+                <label class="checkbox_label"><input id="ecc_ai_double" type="checkbox" /><span>순서를 바꿔 한 번 더 물어 판정 확인 (요청 1번 더)</span></label>
                 <small>슬래시 명령: <code>/extconflict</code> (전체 검사), <code>/extconflict 링크</code> (링크 비교)</small>
             </div>
         </div>
@@ -1123,7 +1568,8 @@ function createSettingsUI() {
     url.value = s.lastUrl || '';
     url.addEventListener('change', () => { s.lastUrl = url.value.trim(); saveSettingsDebounced(); });
 
-    for (const [id, key] of [['ecc_include_disabled', 'includeDisabled'], ['ecc_include_system', 'includeSystem']]) {
+    for (const [id, key] of [['ecc_include_disabled', 'includeDisabled'], ['ecc_include_system', 'includeSystem'], ['ecc_runtime', 'runtimeRecord'],
+        ['ecc_ai_followup', 'aiFollowUp'], ['ecc_ai_double', 'aiDoubleCheck']]) {
         const el = document.getElementById(id);
         el.checked = !!s[key];
         el.addEventListener('change', () => { s[key] = el.checked; saveSettingsDebounced(); });
@@ -1134,6 +1580,15 @@ function createSettingsUI() {
         checkLink(s.lastUrl);
     });
     document.getElementById('ecc_check_installed').addEventListener('click', () => checkInstalled());
+    const rtState = () => {
+        const el = document.getElementById('ecc_rt_state');
+        if (!el) return;
+        el.textContent = s.runtimeRecord === rec.installed
+            ? (rec.installed ? '지금 기록 중이에요.' : '')
+            : '바꾼 설정은 새로고침한 뒤부터 적용돼요.';
+    };
+    rtState();
+    document.getElementById('ecc_runtime').addEventListener('change', rtState);
 
     const sel = document.getElementById('ecc_ai_profile');
     fillProfileSelect(sel, s.aiProfileId);
@@ -1200,6 +1655,19 @@ function loadedWhileDisabled() {
     return !!SELF_FOLDER && disabled.includes(SELF_FOLDER);
 }
 
+// Runtime recorder: installed now, while this module is evaluated, so it is in place before extensions that
+// load after this one (manifest loading_order -10). Settings are already loaded at this point.
+if (globalThis.SillyTavern?.getContext && !loadedWhileDisabled()) {
+    try {
+        const saved = SillyTavern.getContext().extensionSettings?.[MODULE];
+        if (saved?.runtimeRecord === false) rec.reason = 'off';
+        else installRecorder({ watch: saved?.runtimeWatch, selfFolder: SELF_FOLDER });
+    } catch (err) {
+        rec.reason = String(err?.message || err);
+        console.warn(LOG, 'runtime recorder failed', err);
+    }
+}
+
 if (globalThis.SillyTavern?.getContext) {
     const { eventSource, event_types } = SillyTavern.getContext();
     eventSource.on(event_types.APP_READY, () => {
@@ -1219,7 +1687,7 @@ if (globalThis.SillyTavern?.getContext) {
                     if (sel) fillProfileSelect(sel, getSettings().aiProfileId);
                 });
             }
-            console.log(LOG, 'ready', SELF_FOLDER);
+            console.log(LOG, 'ready', SELF_FOLDER, rec.installed ? `(runtime recorder on, loaded before: ${rec.loadedBefore.length})` : `(runtime recorder off: ${rec.reason})`);
         } catch (err) {
             console.error(LOG, 'init failed', err);
         }
