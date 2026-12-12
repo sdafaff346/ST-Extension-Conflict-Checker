@@ -55,3 +55,17 @@
 .ecc-rt-status { font-size: 0.88em; opacity: 0.85; margin-bottom: 8px; }
 .ecc-ai-quote { font-size: 0.85em; opacity: 0.85; margin-top: 2px; }
 .ecc-ai-warn { font-size: 0.88em; color: #e6aa28; margin-top: 3px; }
+
+/* v1.6: findings that appeared after an extension update */
+.ecc-report .ecc-badge.ecc-new {
+    background: rgba(200, 80, 200, 0.25);
+    border: 1px solid rgba(200, 80, 200, 0.6);
+    margin-left: 4px;
+}
+.ecc-report .ecc-target ul {
+    margin: 4px 0;
+}
+.ecc-report .ecc-new-item {
+    color: rgb(210, 110, 210);
+    font-weight: bold;
+}

@@ -36,6 +36,11 @@ const defaultSettings = Object.freeze({
     runtimeWatch: { globals: [], settings: [], patches: [], interceptors: [] },
     aiFollowUp: true,
     aiDoubleCheck: false,
+    // v1.6: update check. knownExtensions: folder -> { v: version, h: code hash, s: finding ids or null }
+    updateCheck: true,
+    updateToast: true,
+    knownExtensions: {},
+    lastUpdate: null,
 });
 
 // Keys in extension_settings that belong to ST core; writing them is normal, not a conflict
@@ -64,6 +69,8 @@ function getSettings() {
             extensionSettings[MODULE][key] = structuredClone(defaultSettings[key]);
         }
     }
+    const k = extensionSettings[MODULE].knownExtensions;
+    if (!k || typeof k !== 'object' || Array.isArray(k)) extensionSettings[MODULE].knownExtensions = {};
     const w = extensionSettings[MODULE].runtimeWatch;
     if (!w || typeof w !== 'object' || Array.isArray(w)) extensionSettings[MODULE].runtimeWatch = structuredClone(defaultSettings.runtimeWatch);
     for (const k of Object.keys(defaultSettings.runtimeWatch)) {
@@ -132,6 +139,7 @@ async function collectSources(resolveUrl, label) {
     const files = [];
     const seen = new Set();
     let bytes = 0;
+    let skipped = 0;
     const queue = [];
     if (manifest.js) queue.push(manifest.js);
     if (manifest.css) queue.push(manifest.css);
@@ -145,6 +153,7 @@ async function collectSources(resolveUrl, label) {
             text = await fetchText(resolveUrl(rel));
         } catch (err) {
             console.debug(LOG, label, 'skip', rel, err.message);
+            skipped++;
             continue;
         }
         bytes += text.length;
@@ -155,7 +164,7 @@ async function collectSources(resolveUrl, label) {
             }
         }
     }
-    return { manifest, files };
+    return { manifest, files, skipped };
 }
 
 // Relative imports and Handlebars templates referenced from a JS file
@@ -601,7 +610,7 @@ export function mergeFindings(findings) {
         }
         const names = [...new Set(list.flatMap(f => [f.a, f.b]))];
         const parties = [...new Set(list.flatMap(f => f.parties || []))];
-        out.push({ ...list[0], a: names.join(' · '), b: '', group: names.length, parties, others: names });
+        out.push({ ...list[0], a: names.join(' · '), b: '', group: names.length, parties, others: names, isNew: list.some(f => f.isNew), newItems: [...new Set(list.flatMap(f => f.newItems || []))] });
     }
     return out;
 }
@@ -673,9 +682,9 @@ async function loadInstalled(force = false) {
     const loaded = await mapLimit(entries, FETCH_CONCURRENCY, async (e) => {
         try {
             const base = `/scripts/extensions/${e.name.split('/').map(encodeURIComponent).join('/')}/`;
-            const { manifest, files } = await collectSources(rel => base + rel.split('/').map(encodeURIComponent).join('/'), e.name);
+            const { manifest, files, skipped } = await collectSources(rel => base + rel.split('/').map(encodeURIComponent).join('/'), e.name);
             return {
-                name: e.name, type: e.type, enabled: !disabled.has(e.name), manifest,
+                name: e.name, type: e.type, enabled: !disabled.has(e.name), manifest, skipped,
                 label: manifest.display_name || e.name.replace(/^third-party\//, ''),
                 fp: fingerprint(manifest, files, coreIds),
                 files,
@@ -778,10 +787,11 @@ function renderReport(title, findings, scanned, extra = '') {
         <div class="ecc-item ecc-${f.sev}" data-fid="${f.id}">
             <div class="ecc-item-head">
                 <span class="ecc-badge">${sevLabel[f.sev]}</span>
+                ${f.isNew ? '<span class="ecc-badge ecc-new">업데이트 후 새로 생김</span>' : ''}
                 <b>${esc(f.title)}</b>
             </div>
             <div class="ecc-pair">${f.group ? `<small>확장 ${f.group}개:</small> ` : ''}${esc(f.a)}${f.b ? ` <i class="fa-solid fa-arrows-left-right"></i> ${esc(f.b)}` : ''}</div>
-            <ul>${f.items.slice(0, 12).map(i => `<li><code>${esc(i)}</code></li>`).join('')}${f.items.length > 12 ? `<li>…외 ${f.items.length - 12}개</li>` : ''}</ul>
+            <ul>${f.items.slice(0, 12).map(i => `<li><code>${esc(i)}</code>${f.newItems?.includes(i) && f.newItems.length < f.items.length ? ' <small class="ecc-new-item">새로</small>' : ''}</li>`).join('')}${f.items.length > 12 ? `<li>…외 ${f.items.length - 12}개</li>` : ''}</ul>
             <div class="ecc-hint">${esc(f.hint)}</div>
             ${f.rt ? `<div class="ecc-rt ecc-rt-${f.rt.state}"><span class="ecc-badge">${RT_LABEL[f.rt.state] || ''}</span> ${esc(f.rt.text)}</div>` : ''}
         </div>`;
@@ -1475,7 +1485,7 @@ function summaryText(findings) {
  * Adds runtime results to findings and saves what to watch after the next reload.
  * Returns a short status block for the report.
  */
-function runtimeCheck(findings, installed) {
+function runtimeCheck(findings, installed, { mergeWatch = false } = {}) {
     const s = getSettings();
     const labels = new Map(installed.map(e => [ownerIdOf(e.name), e.label]));
     if (s.runtimeRecord && rec.installed) {
@@ -1488,6 +1498,8 @@ function runtimeCheck(findings, installed) {
 
     // Watch list for the next page load: names the static scan says are shared
     const want = { globals: new Set(), settings: new Set(), patches: new Set(), interceptors: new Set() };
+    // A partial check (only updated extensions) adds to the list instead of replacing it
+    if (mergeWatch) for (const k of Object.keys(want)) for (const x of s.runtimeWatch[k] || []) want[k].add(x);
     for (const f of findings) {
         const bucket = { global: 'globals', settings: 'settings', patch: 'patches', interceptor: 'interceptors' }[f.kind];
         if (bucket) for (const r of f.raw || []) if (typeof r === 'string') want[bucket].add(r);
@@ -1521,6 +1533,270 @@ function runtimeCheck(findings, installed) {
     return `<div class="ecc-rt-status"><i class="fa-solid fa-wave-square"></i> ${esc(line)}</div>`;
 }
 
+// ---------------------------------------------------------------- update check
+
+// ST 1.19.1 has no "extension updated" event: updates (button, auto-update at start) only change files on disk,
+// then the page is reloaded. So the checker remembers each extension's version and code hash and compares.
+const UPDATE_DELAY_MS = 4000;
+const MAX_SIGS = 1500;
+let updateBusy = false;
+let updateResult = null; // last update report built in this page: { html, text }
+
+/**
+ * Short ids for each item of one finding, seen from extension `self` (one id per item, so a finding that
+ * only gained an item keeps its old items as old). Exported for testing.
+ */
+export function findingSigs(f, self) {
+    const other = (f.parties || []).filter(p => p !== self).sort().join('+');
+    const items = f.items?.length ? f.items : [''];
+    return items.map(it => simpleHash(`${f.kind || f.title}|${f.sev}|${other}|${it}`));
+}
+
+/** Marks f.isNew and f.newItems from a test that says whether one item id (of party p) is new. */
+function markNew(f, isNewSig) {
+    const flags = (f.items?.length ? f.items : ['']).map(() => false);
+    for (const p of f.parties || []) {
+        findingSigs(f, p).forEach((sig, i) => { if (isNewSig(p, sig)) flags[i] = true; });
+    }
+    f.newItems = (f.items || []).filter((_, i) => flags[i]);
+    f.isNew = flags.some(Boolean);
+}
+
+/**
+ * What changed since the last check. Pure, exported for testing.
+ * @param {Record<string, {v: string, h: string}>} known saved records
+ * @param {{name: string, version: string, hash: string, skipped?: number}[]} list extensions now (skipped: files that could not be read)
+ */
+export function diffKnown(known, list) {
+    const updated = [];
+    const added = [];
+    const seen = new Set();
+    for (const e of list) {
+        seen.add(e.name);
+        if (e.skipped) continue; // a failed read must never look like an update
+        const k = known?.[e.name];
+        if (!k) {
+            added.push(e.name);
+            continue;
+        }
+        const from = k.v || '';
+        const to = e.version || '';
+        if (k.h !== e.hash || from !== to) updated.push({ name: e.name, from, to, codeOnly: from === to });
+    }
+    const removed = Object.keys(known || {}).filter(n => !seen.has(n));
+    return { updated, added, removed };
+}
+
+/** Pairwise findings of `targets` against everything in `pool`, each pair once. */
+function pairFindings(targets, pool) {
+    const out = [];
+    const done = new Set();
+    for (const t of targets) {
+        for (const o of pool) {
+            if (t.name === o.name) continue;
+            const key = [t.name, o.name].sort().join('\n');
+            if (done.has(key)) continue;
+            done.add(key);
+            out.push(...compare(t, o));
+        }
+    }
+    return out;
+}
+
+function versionText(u) {
+    if (u.codeOnly) return `${u.to || '버전 없음'} (버전 번호는 같고 코드만 바뀜)`;
+    return `${u.from || '?'} → ${u.to || '?'}`;
+}
+
+/**
+ * Report for updated extensions: each one against every other extension in scope.
+ * fresh(f) says whether a finding was not there before the update.
+ */
+async function buildUpdateReport(items, all, fresh) {
+    const scope = filterInstalled(all);
+    const byName = new Map(all.map(e => [e.name, e]));
+    const targets = items.map(u => byName.get(u.name)).filter(Boolean);
+    const pairs = pairFindings(targets, scope);
+    for (const f of pairs) markNew(f, fresh);
+    const stVersion = await getStVersion();
+    const alone = targets.flatMap(t => checkTargetAlone(t, all.filter(e => e.name !== t.name), stVersion)
+        .filter(f => f.title !== '이미 설치된 확장과 같은 것')
+        .map(f => ({ ...f, parties: [t.name] })));
+    const merged = mergeFindings([...pairs, ...alone]);
+    const rtNote = runtimeCheck(merged, scope, { mergeWatch: true });
+    const list = items.map(u => `<li><b>${esc(byName.get(u.name)?.label || u.label || u.name)}</b> ${esc(versionText(u))}</li>`).join('');
+    const newCount = merged.filter(f => f.isNew && f.sev !== 'info').length;
+    const head = `<div class="ecc-target">업데이트된 확장<ul>${list}</ul><small>${newCount ? `업데이트 뒤 새로 생긴 위험·주의 ${newCount}건은 "업데이트 후 새로 생김"으로 표시했어요.` : '업데이트 뒤 새로 생긴 위험·주의는 없어요.'} 업데이트된 확장과 다른 확장 사이만 검사했어요.</small></div>`;
+    const html = renderReport('업데이트된 확장 충돌 검사', merged, [...targets, ...scope.filter(e => !targets.includes(e))], head + rtNote);
+    return { html, findings: merged, newCount, text: `${summaryText(merged)} new=${newCount}` };
+}
+
+/**
+ * Compares installed extensions with the saved records, checks updated ones, saves the new records.
+ * Returns { state: 'first' | 'none' | 'updated', report?, items? }.
+ */
+async function runUpdateCheck() {
+    const s = getSettings();
+    const all = await loadInstalled(true);
+    const tracked = all.filter(e => e.type !== 'system');
+    const known = s.knownExtensions;
+    const firstRun = !Object.keys(known).length;
+    const { updated, added, removed } = diffKnown(known, tracked.map(e => ({ name: e.name, version: e.manifest.version || '', hash: e.fp.hash, skipped: e.skipped })));
+    const scope = filterInstalled(all);
+    const inScope = new Set(scope.map(e => e.name));
+    const items = firstRun ? [] : updated.filter(u => inScope.has(u.name));
+
+    let report = null;
+    if (items.length) {
+        const fresh = (p, sig) => {
+            const old = known[p]?.s;
+            return items.some(u => u.name === p) && Array.isArray(old) && !old.includes(sig);
+        };
+        report = await buildUpdateReport(items, all, fresh);
+        const freshIds = [];
+        for (const f of report.findings) {
+            if (!f.isNew) continue;
+            for (const p of f.parties || []) {
+                findingSigs(f, p).forEach(sig => { if (fresh(p, sig)) freshIds.push(`${p}|${sig}`); });
+            }
+        }
+        s.lastUpdate = {
+            at: Date.now(),
+            items: items.map(u => ({ ...u, label: all.find(e => e.name === u.name)?.label || u.name })),
+            fresh: freshIds.slice(0, MAX_SIGS),
+            danger: report.findings.filter(f => f.sev === 'danger').length,
+            caution: report.findings.filter(f => f.sev === 'caution').length,
+            newCount: report.newCount,
+            // Without an earlier record nothing can be called "new": the toast then goes by danger alone
+            baseline: items.every(u => Array.isArray(known[u.name]?.s)),
+        };
+        updateResult = report;
+    }
+
+    // New records. Finding ids are kept so the next update can tell which findings are new.
+    // Any change refreshes every extension's ids, because one update changes the findings of its partners too.
+    const changed = firstRun || updated.length || added.length || removed.length
+        || scope.some(e => e.type !== 'system' && !e.skipped && !Array.isArray(known[e.name]?.s));
+    if (changed) {
+        const sigs = new Map();
+        const sigScope = scope.filter(e => e.type !== 'system');
+        for (const f of pairFindings(sigScope, sigScope)) {
+            for (const p of f.parties || []) {
+                if (!sigs.has(p)) sigs.set(p, new Set());
+                for (const sig of findingSigs(f, p)) sigs.get(p).add(sig);
+            }
+        }
+        for (const e of tracked) {
+            if (e.skipped) continue;
+            const old = known[e.name];
+            const mine = [...(sigs.get(e.name) || [])];
+            // Too many to keep: store nothing rather than a cut list (a cut list would make old items look new)
+            const s2 = inScope.has(e.name) ? (mine.length > MAX_SIGS ? null : mine) : (old && old.h === e.fp.hash ? old.s ?? null : null);
+            known[e.name] = { v: e.manifest.version || '', h: e.fp.hash, s: s2 };
+        }
+        for (const n of removed) delete known[n];
+        SillyTavern.getContext().saveSettingsDebounced();
+    }
+    updatePanelState(firstRun ? `확장 ${tracked.length}개의 지금 상태를 기억했어요. 다음에 업데이트되면 그 확장을 다시 검사해요.` : '');
+    if (firstRun) return { state: 'first' };
+    return items.length ? { state: 'updated', report, items } : { state: 'none' };
+}
+
+/** Runs after page load. Says nothing unless an update brought a danger/caution item that is new (corner toast, never a popup). */
+async function autoUpdateCheck() {
+    if (updateBusy || !getSettings().updateCheck) return;
+    updateBusy = true;
+    try {
+        const r = await runUpdateCheck();
+        if (r.state !== 'updated') return;
+        const s = getSettings();
+        const lu = s.lastUpdate;
+        const worth = lu.baseline ? lu.newCount > 0 : lu.danger > 0;
+        console.log(LOG, 'updated extensions checked', r.items.map(u => u.name), r.report.text);
+        if (!s.updateToast || !worth) return;
+        const names = lu.items.map(u => u.label).slice(0, 3).join(', ') + (lu.items.length > 3 ? ` 외 ${lu.items.length - 3}개` : '');
+        const msg = lu.baseline
+            ? `${names} 업데이트 뒤 새로 생긴 충돌 신호 ${lu.newCount}건. 눌러서 보기`
+            : `${names} 업데이트됨: 충돌 위험 ${lu.danger}건. 눌러서 보기`;
+        toastr.warning(msg, '확장 충돌 검사기', { timeOut: 15000, extendedTimeOut: 5000, onclick: () => openUpdateReport() });
+    } catch (err) {
+        console.warn(LOG, 'update check failed', err);
+    } finally {
+        updateBusy = false;
+    }
+}
+
+/** Shows the last update report; rebuilds it after a reload from the saved names. */
+async function openUpdateReport() {
+    const s = getSettings();
+    if (!updateResult) {
+        if (!s.lastUpdate?.items?.length) {
+            toastr.info('아직 업데이트된 확장을 검사한 기록이 없어요.');
+            return '';
+        }
+        const fresh = new Set(s.lastUpdate.fresh || []);
+        updateResult = await withLoader('업데이트 검사 결과를 다시 만드는 중…', async () => {
+            const all = await loadInstalled(true);
+            return buildUpdateReport(s.lastUpdate.items, all, (p, sig) => fresh.has(`${p}|${sig}`));
+        });
+    }
+    await showReport(updateResult.html);
+    return updateResult.text;
+}
+
+/** Button and /extconflict updated: check now (works before a reload too, since files are read from disk). */
+async function checkUpdatesNow({ silent = false } = {}) {
+    if (checking || updateBusy) {
+        toastr.info('이미 검사 중이에요.');
+        return '';
+    }
+    checking = true;
+    updateBusy = true;
+    let r;
+    try {
+        r = await withLoader('업데이트된 확장을 찾는 중…', () => runUpdateCheck());
+    } catch (err) {
+        console.error(LOG, err);
+        toastr.error(err.message || String(err), '업데이트 확인 실패');
+        return `error: ${err.message}`;
+    } finally {
+        checking = false;
+        updateBusy = false;
+    }
+    if (r.state === 'first') {
+        toastr.info('지금 상태를 기억했어요. 다음에 확장이 업데이트되면 그 확장을 다시 검사해요.');
+        return 'baseline saved';
+    }
+    if (r.state === 'none') {
+        toastr.info('지난번 확인 이후 업데이트된 확장이 없어요.');
+        return 'no updates';
+    }
+    if (!silent) await showReport(r.report.html);
+    return r.report.text;
+}
+
+function updatePanelState(note = '') {
+    const el = document.getElementById('ecc_update_state');
+    if (!el) return;
+    const lu = getSettings().lastUpdate;
+    const view = document.getElementById('ecc_update_view');
+    if (view) view.style.display = lu?.items?.length ? '' : 'none';
+    if (note) {
+        el.textContent = note;
+        return;
+    }
+    if (!lu?.items?.length) {
+        el.textContent = '';
+        return;
+    }
+    const when = new Date(lu.at).toLocaleString();
+    const names = lu.items.map(u => `${u.label} ${versionText(u)}`).join(', ');
+    const result = lu.baseline
+        ? (lu.newCount ? `새로 생긴 위험·주의 ${lu.newCount}건` : '새로 생긴 위험·주의 없음')
+        : `위험 ${lu.danger} · 주의 ${lu.caution}`;
+    el.textContent = `마지막 업데이트 검사 (${when}): ${names} → ${result}`;
+}
+
 // ---------------------------------------------------------------- settings panel
 
 function createSettingsUI() {
@@ -1539,6 +1815,13 @@ function createSettingsUI() {
                     <div id="ecc_check_link" class="menu_button menu_button_icon"><i class="fa-solid fa-magnifying-glass"></i><span>링크 검사</span></div>
                 </div>
                 <div id="ecc_check_installed" class="menu_button menu_button_icon"><i class="fa-solid fa-puzzle-piece"></i><span>설치된 확장 전체 검사</span></div>
+                <div class="flex-container">
+                    <div id="ecc_update_now" class="menu_button menu_button_icon"><i class="fa-solid fa-arrows-rotate"></i><span>업데이트된 확장 검사</span></div>
+                    <div id="ecc_update_view" class="menu_button menu_button_icon" style="display:none"><i class="fa-solid fa-clock-rotate-left"></i><span>마지막 결과 보기</span></div>
+                </div>
+                <label class="checkbox_label"><input id="ecc_update_check" type="checkbox" /><span>확장이 업데이트되면 그 확장을 자동으로 다시 검사 (페이지를 열 때)</span></label>
+                <label class="checkbox_label"><input id="ecc_update_toast" type="checkbox" /><span>업데이트 뒤 새 충돌 신호가 있으면 구석에 작은 알림 띄우기</span></label>
+                <small id="ecc_update_state"></small>
                 <label class="checkbox_label"><input id="ecc_include_disabled" type="checkbox" /><span>꺼진 확장도 포함</span></label>
                 <label class="checkbox_label"><input id="ecc_include_system" type="checkbox" /><span>ST 기본 내장 확장도 포함</span></label>
                 <label class="checkbox_label"><input id="ecc_runtime" type="checkbox" /><span>실행 중 확인 (실제로 겹쳤는지 기록해서 함께 보여줌)</span></label>
@@ -1557,7 +1840,7 @@ function createSettingsUI() {
                 <small>출력 형식(JSON)과 항목 종류별 판정 기준은 항상 뒤에 자동으로 붙어요. 모델이 읽는 글이라 영어를 권장해요.</small>
                 <label class="checkbox_label"><input id="ecc_ai_followup" type="checkbox" /><span>AI가 코드를 더 보고 싶어 하면 한 번 더 보내기 (요청 최대 1번 더)</span></label>
                 <label class="checkbox_label"><input id="ecc_ai_double" type="checkbox" /><span>순서를 바꿔 한 번 더 물어 판정 확인 (요청 1번 더)</span></label>
-                <small>슬래시 명령: <code>/extconflict</code> (전체 검사), <code>/extconflict 링크</code> (링크 비교)</small>
+                <small>슬래시 명령: <code>/extconflict</code> (전체 검사), <code>/extconflict 링크</code> (링크 비교), <code>/extconflict updated</code> (업데이트된 확장만)</small>
             </div>
         </div>
     </div>`;
@@ -1569,7 +1852,7 @@ function createSettingsUI() {
     url.addEventListener('change', () => { s.lastUrl = url.value.trim(); saveSettingsDebounced(); });
 
     for (const [id, key] of [['ecc_include_disabled', 'includeDisabled'], ['ecc_include_system', 'includeSystem'], ['ecc_runtime', 'runtimeRecord'],
-        ['ecc_ai_followup', 'aiFollowUp'], ['ecc_ai_double', 'aiDoubleCheck']]) {
+        ['ecc_ai_followup', 'aiFollowUp'], ['ecc_ai_double', 'aiDoubleCheck'], ['ecc_update_check', 'updateCheck'], ['ecc_update_toast', 'updateToast']]) {
         const el = document.getElementById(id);
         el.checked = !!s[key];
         el.addEventListener('change', () => { s[key] = el.checked; saveSettingsDebounced(); });
@@ -1580,6 +1863,9 @@ function createSettingsUI() {
         checkLink(s.lastUrl);
     });
     document.getElementById('ecc_check_installed').addEventListener('click', () => checkInstalled());
+    document.getElementById('ecc_update_now').addEventListener('click', () => checkUpdatesNow());
+    document.getElementById('ecc_update_view').addEventListener('click', () => openUpdateReport());
+    updatePanelState();
     const rtState = () => {
         const el = document.getElementById('ecc_rt_state');
         if (!el) return;
@@ -1622,17 +1908,18 @@ function registerCommand() {
         name: 'extconflict',
         callback: async (_named, unnamed) => {
             const link = String(unnamed ?? '').trim();
+            if (/^updated?$/i.test(link)) return await checkUpdatesNow();
             return link ? await checkLink(link) : await checkInstalled();
         },
         returns: 'danger/caution/info counts',
         unnamedArgumentList: [
             SlashCommandArgument.fromProps({
-                description: 'GitHub link of the extension to compare (empty = check installed extensions against each other)',
+                description: 'GitHub link of the extension to compare (empty = check installed extensions against each other, "updated" = only extensions updated since the last check)',
                 typeList: [ARGUMENT_TYPE.STRING],
                 isRequired: false,
             }),
         ],
-        helpString: '<div>확장 충돌 검사. <code>/extconflict</code> 설치된 확장끼리, <code>/extconflict https://github.com/…</code> 새 확장과 비교.</div>',
+        helpString: '<div>확장 충돌 검사. <code>/extconflict</code> 설치된 확장끼리, <code>/extconflict https://github.com/…</code> 새 확장과 비교, <code>/extconflict updated</code> 업데이트된 확장만 다시 검사.</div>',
     }));
 }
 
@@ -1687,6 +1974,8 @@ if (globalThis.SillyTavern?.getContext) {
                     if (sel) fillProfileSelect(sel, getSettings().aiProfileId);
                 });
             }
+            // Update check: after the page settles, in the background
+            setTimeout(() => autoUpdateCheck(), UPDATE_DELAY_MS);
             console.log(LOG, 'ready', SELF_FOLDER, rec.installed ? `(runtime recorder on, loaded before: ${rec.loadedBefore.length})` : `(runtime recorder off: ${rec.reason})`);
         } catch (err) {
             console.error(LOG, 'init failed', err);
