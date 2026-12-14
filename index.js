@@ -27,6 +27,9 @@ const defaultSettings = Object.freeze({
     aiUsePreset: false,
     aiPrompt: '',
     aiMaxTokens: 8000,
+    // v1.6.1: AI requests never wait forever; streaming keeps relays (e.g. behind Cloudflare) from timing out
+    aiTimeoutSec: 300,
+    aiStream: true,
     aiConsent: false,
     includeDisabled: false,
     includeSystem: false,
@@ -918,25 +921,121 @@ function profileOverrides(profileId) {
     return out;
 }
 
+/** A request stopped by the checker: kind is 'timeout' (no answer in time) or 'cancel' (the user pressed the button). */
+export class AiStop extends Error {
+    constructor(kind, seconds = 0) {
+        super(kind === 'timeout' ? `no answer for ${seconds}s` : 'cancelled');
+        this.kind = kind;
+        this.seconds = seconds;
+    }
+}
+
+// The running review: progress callback and how to stop it (set by runAiReview)
+let aiRun = null;
+
 /**
- * Sends ONLY the given system + user messages.
+ * Sends ONLY the given system + user messages. Returns { content, reasoning }.
  * With a profile: the profile's API, model, key and proxy are used; the profile's preset
  * (prompt order, samplers) and instruct template are skipped unless usePreset is on.
  * Without a profile: falls back to the current connection via generateRaw (no chat, no character card).
+ * Never waits forever: stops after `timeoutSec` without any data (streaming: since the last piece),
+ * and aiRun.abort() stops it at once.
  */
-async function callLLM(system, user, maxTokens, profileId, usePreset = false) {
+async function callLLM(system, user, maxTokens, profileId, usePreset = false, { timeoutSec = 300, stream = true } = {}) {
     const ctx = SillyTavern.getContext();
-    if (profileId && ctx.ConnectionManagerRequestService) {
-        const res = await ctx.ConnectionManagerRequestService.sendRequest(
-            profileId,
-            [{ role: 'system', content: system }, { role: 'user', content: user }],
-            maxTokens,
-            { stream: false, extractData: true, includePreset: !!usePreset, includeInstruct: !!usePreset },
-            profileOverrides(profileId),
-        );
-        return typeof res === 'string' ? res : (res?.content ?? '');
+    const controller = new AbortController();
+    const run = aiRun;
+    const progress = (x) => { try { run?.onProgress?.(x); } catch { /* UI only */ } };
+    let stopKind = '';
+    let timer = null;
+    const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => { stopKind = 'timeout'; controller.abort(); }, Math.max(10, timeoutSec) * 1000);
+    };
+    if (run) run.abort = () => { stopKind = 'cancel'; controller.abort(); };
+    arm();
+    const stopped = () => new AiStop(stopKind || 'cancel', timeoutSec);
+    try {
+        if (profileId && ctx.ConnectionManagerRequestService) {
+            const send = (st) => ctx.ConnectionManagerRequestService.sendRequest(
+                profileId,
+                [{ role: 'system', content: system }, { role: 'user', content: user }],
+                maxTokens,
+                { stream: st, signal: controller.signal, extractData: true, includePreset: !!usePreset, includeInstruct: !!usePreset },
+                profileOverrides(profileId),
+            );
+            let res;
+            if (stream) {
+                try {
+                    res = await send(true);
+                } catch (err) {
+                    if (stopKind || controller.signal.aborted) throw stopped();
+                    // Server errors, rate limits and gateway timeouts are not about streaming: asking again would only
+                    // cost more (the model may already have run)
+                    const why = String(err?.cause?.message || err?.message || '');
+                    if (/\b(5\d\d|429)\b|time ?out|quota/i.test(why)) throw err;
+                    // Some relays refuse streaming: ask once more the plain way (nothing was generated yet)
+                    console.warn(LOG, 'streaming request failed, retrying without streaming', err);
+                    progress({ fallback: true });
+                    arm();
+                    res = await send(false);
+                }
+            } else {
+                res = await send(false);
+            }
+            if (typeof res === 'function') {
+                let content = '';
+                let reasoning = '';
+                for await (const chunk of res()) {
+                    content = chunk?.text ?? content;
+                    reasoning = chunk?.state?.reasoning ?? reasoning;
+                    arm();
+                    progress({ chars: content.length, reasoning: reasoning.length });
+                }
+                return { content, reasoning };
+            }
+            if (typeof res === 'string') return { content: res, reasoning: '' };
+            return { content: res?.content ?? '', reasoning: res?.reasoning ?? '' };
+        }
+        const abort = new Promise((_, reject) => controller.signal.addEventListener('abort', () => reject(stopped())));
+        const content = await Promise.race([ctx.generateRaw({ systemPrompt: system, prompt: user, responseLength: maxTokens }), abort]);
+        return { content: String(content ?? ''), reasoning: '' };
+    } catch (err) {
+        if (stopKind || controller.signal.aborted) {
+            // generateRaw has no signal: its stop event ends the request on the server side
+            if (!profileId) try { await ctx.stopGeneration?.(); } catch { /* nothing running */ }
+            throw err instanceof AiStop ? err : stopped();
+        }
+        throw err;
+    } finally {
+        clearTimeout(timer);
+        if (run) run.abort = null;
     }
-    return await ctx.generateRaw({ systemPrompt: system, prompt: user, responseLength: maxTokens });
+}
+
+/** Plain Korean reason for a failed AI request. Exported for testing. */
+export function aiErrorText(err, s = {}) {
+    if (err instanceof AiStop || err?.kind === 'timeout' || err?.kind === 'cancel') {
+        return err.kind === 'cancel'
+            ? '검토를 취소했어요.'
+            : `${err.seconds || s.aiTimeoutSec || 300}초 동안 AI 응답이 없어서 멈췄어요. 중계(프록시) 서버가 느리거나 답을 안 주는 중일 수 있어요. 설정에서 "AI 응답 대기 시간"을 늘리거나 다른 연결 프로필로 해 보세요.`;
+    }
+    const raw = String(err?.cause?.message || err?.message || err || '');
+    const tail = raw && raw !== 'API request failed' ? ` (원래 메시지: ${raw.slice(0, 200)})` : '';
+    if (/No message generated/i.test(raw)) return 'AI가 빈 답을 보냈어요. 추론 모델이면 설정에서 최대 응답 토큰을 늘리거나, 다른 연결 프로필을 골라 보세요.';
+    if (/Unexpected token '?<|<!DOCTYPE|<html|is not valid JSON/i.test(raw)) {
+        return `중계 서버가 AI 답 대신 웹페이지(오류 화면)를 보냈어요. Cloudflare 시간 초과나 차단일 수 있어요. 잠시 뒤 다시 하거나, 설정에서 "답을 조금씩 받기"를 켜 보세요.${tail}`;
+    }
+    if (/\b(524|522|504|502|408)\b|timed? ?out|timeout/i.test(raw)) {
+        return `AI 서버가 시간 안에 답하지 못했어요. 중계 서버(Cloudflare 등)가 오래 걸리는 요청을 끊었을 수 있어요. "답을 조금씩 받기"를 켜거나 검토할 항목이 적을 때 다시 해 보세요.${tail}`;
+    }
+    if (/Failed to fetch|Load failed|NetworkError|network|aborted/i.test(raw)) {
+        return `연결이 끊겼어요. 휴대폰에서 다른 앱으로 갔거나 화면이 꺼졌거나, 인터넷이 잠깐 끊겼을 수 있어요.${tail}`;
+    }
+    if (/^(unknown|unknown error occurred|response not ok|)$/i.test(raw.trim())) {
+        return '중계(프록시) 서버가 오류를 돌려줬는데 이유를 알려주지 않았어요. Cloudflare 시간 초과(524)나 일시적인 서버 오류일 때 이렇게 보여요. 잠시 뒤 다시 하거나, 설정에서 "답을 조금씩 받기"를 켜 보세요. 자세한 내용은 SillyTavern 서버 콘솔에 있어요.';
+    }
+    return raw === 'API request failed' ? 'AI 요청이 실패했어요. 연결 프로필의 API 주소·키·모델을 확인해 주세요.' : raw;
 }
 
 function escRe(s) {
@@ -1196,8 +1295,16 @@ function verdictClass(v) {
  */
 async function reviewRound(findings, s, opts) {
     const { system, user, sent } = buildReviewPrompt(findings, s.aiPrompt, opts);
-    const raw = await callLLM(system, user, s.aiMaxTokens || 8000, s.aiProfileId, s.aiUsePreset);
-    if (!String(raw || '').trim()) throw new Error('AI가 빈 답을 보냈어요. 추론 모델이면 설정에서 최대 응답 토큰을 늘려 보세요.');
+    if (aiRun) Object.assign(aiRun, { round: (aiRun.round || 0) + 1, chars: 0, reasoning: 0, fallback: false, roundStart: Date.now() });
+    const { content: raw, reasoning } = await callLLM(system, user, s.aiMaxTokens || 8000, s.aiProfileId, s.aiUsePreset,
+        { timeoutSec: s.aiTimeoutSec || 300, stream: s.aiStream !== false });
+    if (!String(raw || '').trim()) {
+        if (String(reasoning || '').trim()) {
+            lastRaw += `${lastRaw ? '\n\n----- 다음 요청 -----\n' : ''}[생각(추론)만 옴]\n${reasoning}`;
+            throw new Error(`AI가 생각(추론)만 하고 답 본문을 비워 보냈어요. 설정에서 최대 응답 토큰을 늘리거나(지금 ${s.aiMaxTokens || 8000}), 추론이 짧은 모델을 골라 보세요.`);
+        }
+        throw new Error('AI가 빈 답을 보냈어요. 추론 모델이면 설정에서 최대 응답 토큰을 늘려 보세요.');
+    }
     lastRaw += `${lastRaw ? '\n\n----- 다음 요청 -----\n' : ''}${raw}`;
     const result = normalizeReview(parseJsonLoose(raw));
     const flip = x => (x === 'A' ? 'B' : x === 'B' ? 'A' : x);
@@ -1253,7 +1360,8 @@ export async function reviewFindings(findings, s, call = reviewRound) {
                 truncated = truncated || second.truncated;
                 notes.push(`AI가 요청한 코드 정의 ${found}개를 보내고 ${defs.size}건을 다시 검토했어요.`);
             } catch (err) {
-                notes.push(`추가 코드로 다시 묻는 요청은 실패했어요(${err.message || err}). 첫 판정을 보여줘요.`);
+                if (err?.kind === 'cancel') throw err;
+                notes.push(`추가 코드로 다시 묻는 요청은 실패했어요(${aiErrorText(err, s)}). 첫 판정을 보여줘요.`);
             }
         } else if (asked) {
             notes.push('AI가 더 보고 싶어 한 코드 정의를 확장 소스에서 찾지 못했어요.');
@@ -1275,7 +1383,8 @@ export async function reviewFindings(findings, s, call = reviewRound) {
             }
             notes.push(differ ? `순서를 바꿔 다시 물었더니 ${differ}건은 판정이 달라서 "불확실"로 표시했어요.` : '순서를 바꿔 다시 물어도 판정이 같았어요.');
         } catch (err) {
-            notes.push(`재확인 요청은 실패했어요(${err.message || err}).`);
+            if (err?.kind === 'cancel') throw err;
+            notes.push(`재확인 요청은 실패했어요(${aiErrorText(err, s)}).`);
         }
     }
 
@@ -1287,7 +1396,12 @@ export async function reviewFindings(findings, s, call = reviewRound) {
 }
 
 async function runAiReview(button) {
-    if (aiBusy || !lastReport) return;
+    // Pressing the button again while it runs cancels the review
+    if (aiBusy) {
+        if (aiRun?.button === button) aiRun.abort?.();
+        return;
+    }
+    if (!lastReport) return;
     const s = getSettings();
     const { Popup, POPUP_RESULT, saveSettingsDebounced } = SillyTavern.getContext();
     const requests = 1 + (s.aiFollowUp ? 1 : 0) + (s.aiDoubleCheck ? 1 : 0);
@@ -1305,8 +1419,20 @@ async function runAiReview(button) {
     const original = label?.textContent;
     aiBusy = true;
     lastRaw = '';
-    button.classList.add('disabled');
-    if (label) label.textContent = 'AI가 코드를 읽는 중…';
+    button.classList.add('ecc-busy');
+    const total = requests;
+    const started = Date.now();
+    aiRun = { button, round: 0, chars: 0, reasoning: 0, fallback: false, abort: null, onProgress: (x) => Object.assign(aiRun, x) };
+    const tick = () => {
+        if (!label || !aiRun) return;
+        const sec = Math.round((Date.now() - started) / 1000);
+        const got = aiRun.chars ? ` · 받은 글 ${aiRun.chars}자` : aiRun.reasoning ? ` · AI가 생각하는 중(${aiRun.reasoning}자)` : '';
+        const round = total > 1 && aiRun.round > 1 ? ` · 요청 ${aiRun.round}번째` : '';
+        label.textContent = `AI가 코드를 읽는 중… ${sec}초${got}${round}${aiRun.fallback ? ' · 일반 방식으로 다시 요청' : ''} (누르면 취소)`;
+    };
+    tick();
+    const ticker = setInterval(tick, 1000);
+    if (out) out.innerHTML = `<small class="ecc-ai-wait">답이 올 때까지 기다려요. 아무 응답 없이 ${s.aiTimeoutSec || 300}초가 지나면 멈추고 알려줘요. 휴대폰에서는 끝날 때까지 이 화면을 켜 두세요(다른 앱으로 가면 끊길 수 있어요).</small>`;
 
     try {
         const result = await reviewFindings(findings, s);
@@ -1344,15 +1470,19 @@ async function runAiReview(button) {
         }
         if (label) label.textContent = 'AI 검토 완료 (다시 검토)';
     } catch (err) {
-        console.error(LOG, 'AI review failed', err);
-        let msg = err?.cause?.message || err?.message || String(err);
-        if (/No message generated/i.test(msg)) msg = 'AI가 빈 답을 보냈어요. 추론 모델이면 설정에서 최대 응답 토큰을 늘리거나, 다른 연결 프로필을 골라 보세요.';
-        if (out) out.innerHTML = `<div class="ecc-ai-summary ecc-danger">AI 검토 실패: ${esc(msg)}${lastRaw ? `<details><summary>AI가 보낸 답 보기</summary><pre class="ecc-raw">${esc(lastRaw.slice(0, 4000))}</pre></details>` : ''}</div>`;
+        const cancelled = err?.kind === 'cancel';
+        if (cancelled) console.log(LOG, 'AI review cancelled');
+        else console.error(LOG, 'AI review failed', err);
+        const msg = aiErrorText(err, s);
+        if (out) out.innerHTML = `<div class="ecc-ai-summary ${cancelled ? '' : 'ecc-danger'}">${cancelled ? '' : 'AI 검토 실패: '}${esc(msg)}${lastRaw ? `<details><summary>AI가 보낸 답 보기</summary><pre class="ecc-raw">${esc(lastRaw.slice(0, 4000))}</pre></details>` : ''}</div>`;
         if (label) label.textContent = original;
-        toastr.error(msg, 'AI 검토 실패');
+        if (cancelled) toastr.info(msg);
+        else toastr.error(msg, 'AI 검토 실패');
     } finally {
+        clearInterval(ticker);
+        aiRun = null;
         aiBusy = false;
-        button.classList.remove('disabled');
+        button.classList.remove('ecc-busy');
     }
 }
 
@@ -1832,6 +1962,9 @@ function createSettingsUI() {
                 <label class="checkbox_label"><input id="ecc_ai_preset" type="checkbox" /><span>프로필에 묶인 프리셋 설정(온도 등)도 적용</span></label>
                 <label for="ecc_ai_max">최대 응답 토큰</label>
                 <input id="ecc_ai_max" class="text_pole" type="number" min="500" max="16000" step="100" />
+                <label for="ecc_ai_timeout">AI 응답 대기 시간(초, 이만큼 아무 응답이 없으면 멈춤)</label>
+                <input id="ecc_ai_timeout" class="text_pole" type="number" min="30" max="1800" step="30" />
+                <label class="checkbox_label"><input id="ecc_ai_stream" type="checkbox" /><span>답을 조금씩 받기 (중계 서버에서 시간 초과가 덜 나요. 안 되면 자동으로 일반 방식으로 다시 요청)</span></label>
                 <label for="ecc_ai_prompt">AI 검토 프롬프트 (비우면 기본값)</label>
                 <textarea id="ecc_ai_prompt" class="text_pole" rows="6"></textarea>
                 <div class="flex-container">
@@ -1852,7 +1985,7 @@ function createSettingsUI() {
     url.addEventListener('change', () => { s.lastUrl = url.value.trim(); saveSettingsDebounced(); });
 
     for (const [id, key] of [['ecc_include_disabled', 'includeDisabled'], ['ecc_include_system', 'includeSystem'], ['ecc_runtime', 'runtimeRecord'],
-        ['ecc_ai_followup', 'aiFollowUp'], ['ecc_ai_double', 'aiDoubleCheck'], ['ecc_update_check', 'updateCheck'], ['ecc_update_toast', 'updateToast']]) {
+        ['ecc_ai_followup', 'aiFollowUp'], ['ecc_ai_double', 'aiDoubleCheck'], ['ecc_update_check', 'updateCheck'], ['ecc_update_toast', 'updateToast'], ['ecc_ai_stream', 'aiStream']]) {
         const el = document.getElementById(id);
         el.checked = !!s[key];
         el.addEventListener('change', () => { s[key] = el.checked; saveSettingsDebounced(); });
@@ -1889,6 +2022,13 @@ function createSettingsUI() {
     max.addEventListener('change', () => {
         s.aiMaxTokens = Math.min(16000, Math.max(500, parseInt(max.value) || 8000));
         max.value = s.aiMaxTokens;
+        saveSettingsDebounced();
+    });
+    const timeout = document.getElementById('ecc_ai_timeout');
+    timeout.value = s.aiTimeoutSec;
+    timeout.addEventListener('change', () => {
+        s.aiTimeoutSec = Math.min(1800, Math.max(30, parseInt(timeout.value) || 300));
+        timeout.value = s.aiTimeoutSec;
         saveSettingsDebounced();
     });
     const prompt = document.getElementById('ecc_ai_prompt');

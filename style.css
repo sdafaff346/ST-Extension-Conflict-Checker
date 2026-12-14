@@ -69,3 +69,7 @@
     color: rgb(210, 110, 210);
     font-weight: bold;
 }
+
+/* v1.6.1: running AI review (press again to cancel) */
+.ecc-ai-btn.ecc-busy { opacity: 0.85; }
+.ecc-ai-wait { display: block; opacity: 0.8; margin-top: 4px; }
